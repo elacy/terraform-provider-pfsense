@@ -38,6 +38,7 @@ type dhcpServerModelV0 struct {
 }
 
 var _ resource.ResourceWithUpgradeState = (*dhcpServerResource)(nil)
+var _ resource.ResourceWithMoveState = (*dhcpServerResource)(nil)
 
 // dhcpServerPriorSchemaV0 is the SDKv2 pfsense_dhcp_server schema (from the
 // provider v1 properties map) translated to framework attributes. It mirrors
@@ -67,6 +68,15 @@ var dhcpServerPriorSchemaV0 = schema.Schema{
 		"range_from":         schema.StringAttribute{Optional: true},
 		"range_to":           schema.StringAttribute{Optional: true},
 	},
+}
+
+// MoveState implements resource.ResourceWithMoveState so Terraform `moved`
+// blocks can migrate v1 `pfsense_dhcp_server` state into
+// `pfsense_services_dhcp_server` in place.
+func (r *dhcpServerResource) MoveState(context.Context) []resource.StateMover {
+	return []resource.StateMover{
+		v0StateMover("pfsense_dhcp_server", &dhcpServerPriorSchemaV0, r.upgradeStateV0To1),
+	}
 }
 
 // UpgradeState implements resource.ResourceWithUpgradeState so that existing

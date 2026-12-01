@@ -39,6 +39,7 @@ type dnsResolverHostOverrideModelV0 struct {
 }
 
 var _ resource.ResourceWithUpgradeState = (*dnsResolverHostOverrideResource)(nil)
+var _ resource.ResourceWithMoveState = (*dnsResolverHostOverrideResource)(nil)
 
 // dnsResolverHostOverridePriorSchemaV0 is the PriorSchema for the version 0 →
 // 1 state upgrade. It contains exactly the old SDKv2 properties translated to
@@ -60,6 +61,15 @@ var dnsResolverHostOverridePriorSchemaV0 = schema.Schema{
 			}},
 		},
 	},
+}
+
+// MoveState implements resource.ResourceWithMoveState so Terraform `moved`
+// blocks can migrate v1 `pfsense_unbound_host_override` state into
+// `pfsense_services_dns_resolver_host_override` in place.
+func (r *dnsResolverHostOverrideResource) MoveState(context.Context) []resource.StateMover {
+	return []resource.StateMover{
+		v0StateMover("pfsense_unbound_host_override", &dnsResolverHostOverridePriorSchemaV0, r.upgradeStateV0To1),
+	}
 }
 
 // UpgradeState returns the version 0 → 1 state upgrader for the renamed

@@ -64,6 +64,7 @@ type networkInterfaceModelV0 struct {
 }
 
 var _ resource.ResourceWithUpgradeState = (*networkInterfaceResource)(nil)
+var _ resource.ResourceWithMoveState = (*networkInterfaceResource)(nil)
 
 // networkInterfacePriorSchemaV0 is the SDKv2 pfsense_interface schema (from the
 // provider v1 properties map) translated to framework attributes. It mirrors
@@ -117,6 +118,15 @@ var networkInterfacePriorSchemaV0 = schema.Schema{
 	},
 }
 
+// MoveState implements resource.ResourceWithMoveState so Terraform `moved`
+// blocks can migrate v1 `pfsense_interface` state into
+// `pfsense_network_interface` in place.
+func (r *networkInterfaceResource) MoveState(context.Context) []resource.StateMover {
+	return []resource.StateMover{
+		v0StateMover("pfsense_interface", &networkInterfacePriorSchemaV0, r.upgradeStateV0To1),
+	}
+}
+
 // UpgradeState implements resource.ResourceWithUpgradeState so that existing
 // pfsense_interface state (schema version 0) is migrated in-place to
 // pfsense_network_interface (schema version 1) with no recreation.
@@ -158,6 +168,12 @@ func (r *networkInterfaceResource) upgradeStateV0To1(ctx context.Context, req re
 		return
 	}
 	cur.ID = prior.If
+
+	// Carry the old id over as `assigned_id` (in v1, pfsense_interface.id was
+	// the pfSense interface assignment ID such as "wan", "lan", or "opt1").
+	// When the prior state has no implicit id, it stays null and the first
+	// Read repopulates it from the API's "id" field.
+	cur.AssignedID = emptyToNull(types.StringValue(priorResourceID(req.RawState)))
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &cur)...)
 }

@@ -103,6 +103,7 @@ var _ datasource.DataSource = (*interfacesDataSource)(nil)
 var _ datasource.DataSourceWithConfigure = (*interfacesDataSource)(nil)
 
 type interfaceItem struct {
+	ID     types.String `tfsdk:"id"`
 	If     types.String `tfsdk:"if"`
 	Descr  types.String `tfsdk:"descr"`
 	Enable types.Bool   `tfsdk:"enable"`
@@ -130,6 +131,7 @@ func (d *interfacesDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 				Computed: true,
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
+						"id":     schema.StringAttribute{Computed: true},
 						"if":     schema.StringAttribute{Computed: true},
 						"descr":  schema.StringAttribute{Computed: true},
 						"enable": schema.BoolAttribute{Computed: true},
@@ -160,6 +162,7 @@ func (d *interfacesDataSource) Read(ctx context.Context, req datasource.ReadRequ
 			continue
 		}
 		out = append(out, interfaceItem{
+			ID:     strValue(getString(obj, "id")),
 			If:     strValue(getString(obj, "if")),
 			Descr:  strValue(getString(obj, "descr")),
 			Enable: boolValue(getBool(obj, "enable")),

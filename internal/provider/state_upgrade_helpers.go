@@ -3,12 +3,46 @@ package provider
 import (
 	"context"
 	"strconv"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
+
+// v0StateMover adapts a resource's v0 -> v1 StateUpgrader into a
+// resource.StateMover for Terraform 1.8+ cross-type `moved` blocks. This lets
+// state for renamed v1 resource types move in place without `terraform state mv`
+// (which rejects cross-type moves) or manual state editing.
+func v0StateMover(
+	sourceType string,
+	priorSchema *schema.Schema,
+	upgrade func(context.Context, resource.UpgradeStateRequest, *resource.UpgradeStateResponse),
+) resource.StateMover {
+	return resource.StateMover{
+		SourceSchema: priorSchema,
+		StateMover: func(ctx context.Context, req resource.MoveStateRequest, resp *resource.MoveStateResponse) {
+			if req.SourceTypeName != sourceType || req.SourceSchemaVersion != 0 {
+				return
+			}
+			if !strings.HasSuffix(req.SourceProviderAddress, "/pfsense") {
+				return
+			}
+			upResp := resource.UpgradeStateResponse{
+				State: resp.TargetState,
+			}
+			upgrade(ctx, resource.UpgradeStateRequest{
+				RawState: req.SourceRawState,
+				State:    req.SourceState,
+			}, &upResp)
+			resp.Diagnostics.Append(upResp.Diagnostics...)
+			resp.TargetState = upResp.State
+		},
+	}
+}
 
 // priorResourceID extracts the implicit "id" attribute from the raw prior
 // state during a schema version upgrade.

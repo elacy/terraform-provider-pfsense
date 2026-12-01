@@ -32,6 +32,7 @@ const (
 
 type networkInterfaceModel struct {
 	ID                            types.String `tfsdk:"id"`
+	AssignedID                    types.String `tfsdk:"assigned_id"`
 	If                            types.String `tfsdk:"if"`
 	Enable                        types.Bool   `tfsdk:"enable"`
 	Descr                         types.String `tfsdk:"descr"`
@@ -90,7 +91,8 @@ func (r *networkInterfaceResource) Schema(_ context.Context, _ resource.SchemaRe
 		Version:     1,
 		Description: "Manages a pfSense network interface (e.g. WAN, LAN, OPT). Identified by the interface key (`if`).",
 		Attributes: map[string]schema.Attribute{
-			"id": computedIDAttribute(),
+			"id":          computedIDAttribute(),
+			"assigned_id": constantComputedStringAttribute("The pfSense interface assignment ID (e.g. `wan`, `lan`, `opt1`). Use this value when referencing the interface from firewall rules, DHCP servers, and other resources."),
 			"if": schema.StringAttribute{
 				Required:    true,
 				Description: "The interface key (e.g. `wan`, `lan`, `opt1`). Unique; immutable after creation.",
@@ -114,11 +116,10 @@ func (r *networkInterfaceResource) Schema(_ context.Context, _ resource.SchemaRe
 					stringvalidator.OneOf("static", "dhcp", "none"),
 				},
 			},
-			// ipaddr is Required but only meaningful for a static typev4; a
-			// dhcp/none interface has no address and "" is its only "unset"
-			// value, so the shape validator must tolerate the empty string.
-			"ipaddr":                             requiredStringAttribute("IPv4 address (used when `typev4` is `static`).", allowEmpty(isIPv4Address())),
-			"subnet":                             requiredIntAttribute("IPv4 subnet bit count (used when `typev4` is `static`).", isSubnetBits(32)),
+			// ipaddr and subnet are optional because dhcp/none interfaces report
+			// subnet=null and ipaddr="dhcp" or null.
+			"ipaddr":                             optionalStringAttribute("IPv4 address (or `dhcp` when `typev4` is `dhcp`).", stringvalidator.Any(isIPv4Address(), stringvalidator.OneOf("dhcp"))),
+			"subnet":                             optionalIntAttribute("IPv4 subnet bit count (used when `typev4` is `static`).", isSubnetBits(32)),
 			"gateway":                            optionalStringAttribute("IPv4 gateway (gateway or gateway group name)."),
 			"dhcphostname":                       optionalStringAttribute("Hostname to send to the DHCP server."),
 			"alias_address":                      optionalStringAttribute("IPv4 alias address for the interface."),
@@ -152,7 +153,7 @@ func (r *networkInterfaceResource) Schema(_ context.Context, _ resource.SchemaRe
 			// Marking any of them required would force a config to send values
 			// the API discards, and every apply would then leave a permanent
 			// diff. Supply only the ones the chosen `typev6` mode uses.
-			"ipaddrv6":             optionalStringAttribute("IPv6 address (used when `typev6` is `staticv6`).", isIPv6Address()),
+			"ipaddrv6":             optionalStringAttribute("IPv6 address (or `dhcp6`/`slaac`/`6rd`/`track6`/`6to4` when `typev6` uses dynamic addressing).", stringvalidator.Any(isIPv6Address(), stringvalidator.OneOf("dhcp6", "slaac", "6rd", "track6", "6to4"))),
 			"subnetv6":             optionalIntAttribute("IPv6 subnet bit count (used when `typev6` is `staticv6`).", isSubnetBits(128)),
 			"gatewayv6":            optionalStringAttribute("Optional IPv6 gateway (gateway name)."),
 			"ipv6usev4iface":       optionalBoolAttribute("Use IPv4 gateway as the IPv6 gateway."),
@@ -217,10 +218,17 @@ func (r *networkInterfaceResource) Create(ctx context.Context, req resource.Crea
 	setString(payload, "track6_interface", plan.Track6Interface)
 	setString(payload, "track6_prefix_id_hex", plan.Track6PrefixIDHex)
 	applyNow(payload)
-	if _, err := r.client.Create(ctx, networkInterfaceSingular, payload); err != nil {
+	raw, err := r.client.Create(ctx, networkInterfaceSingular, payload)
+	if err != nil {
 		resp.Diagnostics.AddError("failed to create network interface", err.Error())
 		return
 	}
+	obj, err := decodeObject(raw)
+	if err != nil {
+		resp.Diagnostics.AddError("failed to create network interface", err.Error())
+		return
+	}
+	plan.AssignedID = strValue(getString(obj, "id"))
 	plan.ID = plan.If
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
@@ -245,6 +253,7 @@ func (r *networkInterfaceResource) Read(ctx context.Context, req resource.ReadRe
 		return
 	}
 	state.ID = types.StringValue(iface)
+	state.AssignedID = strValue(getString(obj, "id"))
 	state.If = types.StringValue(iface)
 	state.Enable = boolValue(getBool(obj, "enable"))
 	state.Descr = strValue(getString(obj, "descr"))
@@ -262,7 +271,7 @@ func (r *networkInterfaceResource) Read(ctx context.Context, req resource.ReadRe
 	state.Dhcphostname = strValue(getString(obj, "dhcphostname"))
 	state.AliasAddress = strValue(getString(obj, "alias_address"))
 	state.AliasSubnet = intValue(getInt(obj, "alias_subnet"))
-	state.Dhcprejectfrom = strListValue(ctx, getStringSlice(obj, "dhcprejectfrom"))
+	state.Dhcprejectfrom = strListValuePreservingNull(ctx, state.Dhcprejectfrom, getStringSlice(obj, "dhcprejectfrom"))
 	state.AdvDHCPConfigAdvanced = boolValue(getBool(obj, "adv_dhcp_config_advanced"))
 	state.AdvDHCPPtValues = strValue(getString(obj, "adv_dhcp_pt_values"))
 	state.AdvDHCPPtTimeout = intValue(getInt(obj, "adv_dhcp_pt_timeout"))
@@ -355,9 +364,24 @@ func (r *networkInterfaceResource) Update(ctx context.Context, req resource.Upda
 	setString(payload, "track6_interface", plan.Track6Interface)
 	setString(payload, "track6_prefix_id_hex", plan.Track6PrefixIDHex)
 	applyNow(payload)
-	if _, err := r.client.Update(ctx, networkInterfaceSingular, payload); err != nil {
+	raw, err := r.client.Update(ctx, networkInterfaceSingular, payload)
+	if err != nil {
 		resp.Diagnostics.AddError("failed to update network interface", err.Error())
 		return
+	}
+	obj, err := decodeObject(raw)
+	if err != nil {
+		resp.Diagnostics.AddError("failed to update network interface", err.Error())
+		return
+	}
+	if plan.AssignedID.IsUnknown() {
+		if assigned := getString(obj, "id"); assigned != nil {
+			plan.AssignedID = strValue(assigned)
+		} else if id != nil {
+			plan.AssignedID = types.StringValue(formatID(id))
+		} else {
+			plan.AssignedID = types.StringNull()
+		}
 	}
 	plan.ID = types.StringValue(iface)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)

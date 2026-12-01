@@ -34,6 +34,7 @@ type dhcpStaticMappingModelV0 struct {
 }
 
 var _ resource.ResourceWithUpgradeState = (*dhcpStaticMappingResource)(nil)
+var _ resource.ResourceWithMoveState = (*dhcpStaticMappingResource)(nil)
 
 // dhcpStaticMappingPriorSchemaV0 is the PriorSchema for the version 0 → 1
 // state upgrade. It contains exactly the old SDKv2 properties translated to
@@ -52,6 +53,15 @@ var dhcpStaticMappingPriorSchemaV0 = schema.Schema{
 		"dns_servers":            schema.ListAttribute{ElementType: types.StringType, Optional: true},
 		"arp_table_static_entry": schema.BoolAttribute{Optional: true},
 	},
+}
+
+// MoveState implements resource.ResourceWithMoveState so Terraform `moved`
+// blocks can migrate v1 `pfsense_dhcp_static_mapping` state into
+// `pfsense_services_dhcp_static_mapping` in place.
+func (r *dhcpStaticMappingResource) MoveState(context.Context) []resource.StateMover {
+	return []resource.StateMover{
+		v0StateMover("pfsense_dhcp_static_mapping", &dhcpStaticMappingPriorSchemaV0, r.upgradeStateV0To1),
+	}
 }
 
 // UpgradeState returns the version 0 → 1 state upgrader for the renamed

@@ -499,6 +499,10 @@ func TestNetworkInterfaceUpgradeStateV0To1(t *testing.T) {
 	if got.ID.ValueString() != "wan" {
 		t.Errorf("ID = %q, want the interface key %q", got.ID.ValueString(), "wan")
 	}
+	// The old SDKv2 id is preserved in assigned_id until Read confirms it.
+	if got.AssignedID.ValueString() != "WAN" {
+		t.Errorf("AssignedID = %q, want %q", got.AssignedID.ValueString(), "WAN")
+	}
 	if got.If.ValueString() != "wan" {
 		t.Errorf("If = %q, want wan", got.If.ValueString())
 	}
@@ -561,6 +565,9 @@ func TestNetworkInterfaceUpgradeStateV0To1IDIsInterfaceKey(t *testing.T) {
 	}
 	if got.ID.ValueString() != "opt1" {
 		t.Errorf("ID = %q, want the natural key %q", got.ID.ValueString(), "opt1")
+	}
+	if !got.AssignedID.IsNull() {
+		t.Errorf("AssignedID = %v, want null when RawState has no prior id", got.AssignedID)
 	}
 }
 
