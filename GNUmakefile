@@ -1,8 +1,8 @@
 HOSTNAME    = registry.terraform.io
 NAMESPACE   = elacy
 NAME        = pfsense
-BINARY      = terraform-provider-${NAME}
-VERSION     = 0.1.0
+VERSION     = 2.1.0
+BINARY      = terraform-provider-${NAME}_v${VERSION}
 OS_ARCH     = $(shell go env GOOS)_$(shell go env GOARCH)
 
 default: build
