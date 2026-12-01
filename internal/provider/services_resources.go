@@ -126,7 +126,9 @@ func (r *dhcpServerResource) payload(m dhcpServerModel) map[string]any {
 	setStringList(p, "winsserver", m.WINSServer)
 	setStringList(p, "ntpserver", m.NTPServer)
 	setString(p, "denyunknown", m.DenyUnknown)
-	p["staticmap"] = listObjects(m.StaticMap)
+	if !m.StaticMap.IsNull() && !m.StaticMap.IsUnknown() {
+		p["staticmap"] = listObjects(m.StaticMap)
+	}
 	return p
 }
 
@@ -158,11 +160,11 @@ func (r *dhcpServerResource) Read(ctx context.Context, req resource.ReadRequest,
 	state.DefaultLease = intValue(getInt(obj, "defaultleasetime"))
 	state.MaxLease = intValue(getInt(obj, "maxleasetime"))
 	state.Gateway = strValue(getString(obj, "gateway"))
-	state.DNSServer = strListValue(ctx, getStringSlice(obj, "dnsserver"))
-	state.WINSServer = strListValue(ctx, getStringSlice(obj, "winsserver"))
-	state.NTPServer = strListValue(ctx, getStringSlice(obj, "ntpserver"))
+	state.DNSServer = strListValuePreservingNull(ctx, state.DNSServer, getStringSlice(obj, "dnsserver"))
+	state.WINSServer = strListValuePreservingNull(ctx, state.WINSServer, getStringSlice(obj, "winsserver"))
+	state.NTPServer = strListValuePreservingNull(ctx, state.NTPServer, getStringSlice(obj, "ntpserver"))
 	state.DenyUnknown = strValue(getString(obj, "denyunknown"))
-	state.StaticMap = objectsToListValue(ctx, getSliceMap(obj, "staticmap"), types.ObjectType{AttrTypes: dhcpStaticMapAttrTypes})
+	state.StaticMap = objectsToListValuePreservingNull(ctx, state.StaticMap, getSliceMap(obj, "staticmap"), types.ObjectType{AttrTypes: dhcpStaticMapAttrTypes})
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -304,7 +306,9 @@ func (r *dnsResolverHostOverrideResource) Create(ctx context.Context, req resour
 	setString(payload, "domain", plan.Domain)
 	setStringList(payload, "ip", plan.IP)
 	setString(payload, "descr", plan.Descr)
-	payload["aliases"] = listObjects(plan.Aliases)
+	if !plan.Aliases.IsNull() && !plan.Aliases.IsUnknown() {
+		payload["aliases"] = listObjects(plan.Aliases)
+	}
 	if _, err := r.client.Create(ctx, dnsResolverHostOverrideSingular, applyNow(payload)); err != nil {
 		resp.Diagnostics.AddError("failed to create host override", err.Error())
 		return
@@ -338,7 +342,7 @@ func (r *dnsResolverHostOverrideResource) Read(ctx context.Context, req resource
 	state.Domain = types.StringValue(domain)
 	state.IP = strListValue(ctx, getStringSlice(obj, "ip"))
 	state.Descr = strValue(getString(obj, "descr"))
-	state.Aliases = objectsToListValue(ctx, getSliceMap(obj, "aliases"), types.ObjectType{AttrTypes: dnsAliasAttrTypes})
+	state.Aliases = objectsToListValuePreservingNull(ctx, state.Aliases, getSliceMap(obj, "aliases"), types.ObjectType{AttrTypes: dnsAliasAttrTypes})
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -365,7 +369,9 @@ func (r *dnsResolverHostOverrideResource) Update(ctx context.Context, req resour
 	payload := map[string]any{"id": id}
 	setStringList(payload, "ip", plan.IP)
 	setString(payload, "descr", plan.Descr)
-	payload["aliases"] = listObjects(plan.Aliases)
+	if !plan.Aliases.IsNull() && !plan.Aliases.IsUnknown() {
+		payload["aliases"] = listObjects(plan.Aliases)
+	}
 	if _, err := r.client.Update(ctx, dnsResolverHostOverrideSingular, applyNow(payload)); err != nil {
 		resp.Diagnostics.AddError("failed to update host override", err.Error())
 		return

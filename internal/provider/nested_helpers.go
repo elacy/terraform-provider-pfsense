@@ -94,6 +94,18 @@ func objectsToListValue(ctx context.Context, objs []map[string]any, objType attr
 	return out
 }
 
+// objectsToListValuePreservingNull wraps []map[string]any into a framework List
+// of objects, preserving a null prior state when the API returns an empty slice
+// ([]). pfSense REST API v2 frequently returns [] for omitted optional nested
+// lists (e.g. host override aliases, DHCP staticmap), which would otherwise
+// trigger an endless `[] -> null` plan diff.
+func objectsToListValuePreservingNull(ctx context.Context, prior types.List, objs []map[string]any, objType attr.Type) types.List {
+	if len(objs) == 0 && (prior.IsNull() || prior.IsUnknown()) {
+		return types.ListNull(objType)
+	}
+	return objectsToListValue(ctx, objs, objType)
+}
+
 // goToAttrValue converts a decoded JSON value into the matching framework value.
 func goToAttrValue(typ attr.Type, v any) attr.Value {
 	if lt, ok := typ.(types.ListType); ok {

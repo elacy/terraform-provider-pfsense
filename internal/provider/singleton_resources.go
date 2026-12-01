@@ -184,7 +184,7 @@ func (r *systemDNSResource) Read(ctx context.Context, req resource.ReadRequest, 
 	state.ID = types.StringValue("system")
 	state.DNSAllowOverride = boolValue(getBool(obj, "dnsallowoverride"))
 	state.DNSLocalhost = strValue(getString(obj, "dnslocalhost"))
-	state.DNSServer = strListValue(ctx, getStringSlice(obj, "dnsserver"))
+	state.DNSServer = strListValuePreservingNull(ctx, state.DNSServer, getStringSlice(obj, "dnsserver"))
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -428,7 +428,7 @@ func (r *servicesNTPSettingsResource) Read(ctx context.Context, req resource.Rea
 	obj, _ := decodeObject(raw)
 	state.ID = types.StringValue("system")
 	state.Enable = boolValue(getBool(obj, "enable"))
-	state.Interface = strListValue(ctx, getStringSlice(obj, "interface"))
+	state.Interface = strListValuePreservingNull(ctx, state.Interface, getStringSlice(obj, "interface"))
 	state.NTPMaxPeers = intValue(getInt(obj, "ntpmaxpeers"))
 	state.Orphan = intValue(getInt(obj, "orphan"))
 	state.NTPMinPoll = strValue(getString(obj, "ntpminpoll"))

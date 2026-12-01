@@ -272,6 +272,17 @@ func strValue(s *string) types.String {
 	return types.StringValue(*s)
 }
 
+// strValuePreservingNull wraps a *string into a framework String, preserving a
+// null prior state when the API returns "". pfSense REST API v2 echoes "" for
+// omitted optional string fields (e.g. firewall rule `tag`), which would
+// otherwise trigger an endless `"" -> null` plan diff.
+func strValuePreservingNull(prior types.String, s *string) types.String {
+	if (s == nil || *s == "") && (prior.IsNull() || prior.IsUnknown()) {
+		return types.StringNull()
+	}
+	return strValue(s)
+}
+
 // boolValue wraps a *bool into a framework Bool.
 func boolValue(b *bool) types.Bool {
 	if b == nil {
@@ -302,6 +313,18 @@ func strListValue(ctx context.Context, s []string) types.List {
 		return types.ListNull(types.StringType)
 	}
 	return out
+}
+
+// strListValuePreservingNull wraps []string into a framework List of String,
+// preserving a null prior state when the API returns an empty slice ([]).
+// pfSense REST API v2 frequently returns [] for omitted optional list fields
+// (e.g. icmptype, tcp_flags_out_of, tcp_flags_set, domainsearchlist) after a
+// PATCH, which would otherwise trigger an endless `[] -> null` plan diff.
+func strListValuePreservingNull(ctx context.Context, prior types.List, s []string) types.List {
+	if len(s) == 0 && (prior.IsNull() || prior.IsUnknown()) {
+		return types.ListNull(types.StringType)
+	}
+	return strListValue(ctx, s)
 }
 
 // strSetValue wraps []string into a framework Set of String.
