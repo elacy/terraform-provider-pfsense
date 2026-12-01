@@ -125,18 +125,21 @@ func (r *firewallRuleResource) upgradeStateV0To1(ctx context.Context, req resour
 		return
 	}
 
-	// The v1 provider identifies a rule solely by its `descr`, and Read /
-	// Update / Delete look the rule up with findByKey(..., "descr", <id>).
-	// The v0 `description` was Optional, and the SDKv2 persisted an unset
-	// optional string as "" — so migrating such a rule would produce an
-	// empty id that matches the FIRST unrelated rule with an empty descr and
-	// silently PATCH or DELETE it. Abort the upgrade instead of warning: a
-	// warning does not stop the apply.
+	// When the v0 state carries a numeric pfSense tracker ID in its raw `id`,
+	// preserve it in `tracker` so Read/Update/Delete can resolve the rule
+	// unambiguously even when `description` is empty or duplicated across
+	// rules. If both `description` and a numeric tracker are absent, abort the
+	// upgrade because an empty descr lookup would match an unrelated rule.
 	descr := prior.Description.ValueString()
-	if descr == "" {
+	priorID := priorResourceID(req.RawState)
+	var tracker string
+	if isNumericID(priorID) {
+		tracker = priorID
+	}
+	if descr == "" && tracker == "" {
 		resp.Diagnostics.AddError(
 			"failed to upgrade state for pfsense_firewall_rule",
-			"this rule has no `description`, but the v2 provider identifies firewall rules by a unique `descr` "+
+			"this rule has no `description` and no numeric tracker `id`, so the v2 provider cannot uniquely identify it "+
 				"and would otherwise match an unrelated rule with an empty description. "+
 				"Assign a unique `description` to this rule in the pfSense UI and in your configuration, "+
 				"refresh the v1 state so the description is recorded, then re-run the upgrade.",
@@ -148,6 +151,13 @@ func (r *firewallRuleResource) upgradeStateV0To1(ctx context.Context, req resour
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+
+	if tracker != "" {
+		cur.Tracker = types.StringValue(tracker)
+		if descr == "" {
+			cur.ID = types.StringValue(tracker)
+		}
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &cur)...)

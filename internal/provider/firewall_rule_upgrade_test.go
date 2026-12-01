@@ -629,3 +629,84 @@ func TestRuleUpgradeStateV0To1RawJSON(t *testing.T) {
 		t.Errorf("TCPFlagsAny = %v, want null", got.TCPFlagsAny)
 	}
 }
+
+// TestRuleUpgradeStateV0To1NumericTrackerPreserved verifies that a v0 rule
+// carrying a numeric pfSense tracker in its raw `id` preserves that tracker
+// across the upgrade, allowing both unnamed rules and duplicate-description
+// rules to upgrade without aborting.
+func TestRuleUpgradeStateV0To1NumericTrackerPreserved(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name        string
+		description string
+		wantID      string
+		wantDescr   string
+	}{
+		{
+			name:        "empty description uses tracker as id",
+			description: "",
+			wantID:      "1760294442",
+			wantDescr:   "",
+		},
+		{
+			name:        "non-empty description keeps descr as id and records tracker",
+			description: "Internet Access",
+			wantID:      "Internet Access",
+			wantDescr:   "Internet Access",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rawJSON, err := json.Marshal(map[string]any{
+				"id":          "1760294442",
+				"type":        "pass",
+				"description": tc.description,
+				"interface":   []string{"opt1"},
+				"ip_protocol": "inet",
+				"source":      "any",
+				"destination": "any",
+			})
+			if err != nil {
+				t.Fatalf("marshal prior raw state: %v", err)
+			}
+			raw := &tfprotov6.RawState{JSON: rawJSON}
+			priorValue, err := raw.UnmarshalWithOpts(
+				firewallRulePriorSchemaV0.Type().TerraformType(ctx),
+				tfprotov6.UnmarshalOpts{
+					ValueFromJSONOpts: tftypes.ValueFromJSONOpts{IgnoreUndefinedAttributes: true},
+				},
+			)
+			if err != nil {
+				t.Fatalf("unmarshal prior raw state: %v", err)
+			}
+
+			var r firewallRuleResource
+			var sresp resource.SchemaResponse
+			r.Schema(ctx, resource.SchemaRequest{}, &sresp)
+
+			req := resource.UpgradeStateRequest{
+				RawState: raw,
+				State:    &tfsdk.State{Raw: priorValue, Schema: firewallRulePriorSchemaV0},
+			}
+			resp := resource.UpgradeStateResponse{State: tfsdk.State{Schema: sresp.Schema}}
+			r.upgradeStateV0To1(ctx, req, &resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("upgrade returned diagnostics: %s", resp.Diagnostics)
+			}
+
+			var got firewallRuleModel
+			if diags := resp.State.Get(ctx, &got); diags.HasError() {
+				t.Fatalf("decode upgraded state: %s", diags)
+			}
+			if got.Tracker.ValueString() != "1760294442" {
+				t.Errorf("Tracker = %q, want 1760294442", got.Tracker.ValueString())
+			}
+			if got.ID.ValueString() != tc.wantID {
+				t.Errorf("ID = %q, want %q", got.ID.ValueString(), tc.wantID)
+			}
+			if got.Descr.ValueString() != tc.wantDescr {
+				t.Errorf("Descr = %q, want %q", got.Descr.ValueString(), tc.wantDescr)
+			}
+		})
+	}
+}

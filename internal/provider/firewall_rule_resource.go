@@ -8,17 +8,17 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
 // firewallRuleResource implements pfsense_firewall_rule.
 //
-// pfSense firewall rules have no persistent unique identifier in the REST API
-// (object IDs are array indices). This resource therefore requires a unique
-// `descr` value, which is used as the natural key to locate the rule.
+// pfSense firewall rules have array-index object IDs that shift on reorder,
+// plus a system-assigned immutable numeric `tracker`. When `tracker` is present
+// in state it is used as the primary lookup key (allowing in-place description
+// renames and safe migration of rules with empty or duplicate descriptions),
+// falling back to `descr` when `tracker` is absent (such as on import by descr).
 type firewallRuleResource struct {
 	client *client.Client
 }
@@ -34,6 +34,7 @@ const (
 
 type firewallRuleModel struct {
 	ID              types.String `tfsdk:"id"`
+	Tracker         types.String `tfsdk:"tracker"`
 	Type            types.String `tfsdk:"type"`
 	Interface       types.List   `tfsdk:"interface"`
 	IPProtocol      types.String `tfsdk:"ipprotocol"`
@@ -81,11 +82,9 @@ func (r *firewallRuleResource) Schema(_ context.Context, _ resource.SchemaReques
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:    true,
-				Description: "The rule description (rules are identified by description).",
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.UseStateForUnknown(),
-				},
+				Description: "The rule description (or tracker ID during state migration before a description is assigned).",
 			},
+			"tracker": constantComputedStringAttribute("The pfSense-assigned unique numeric tracker ID for this rule. Used as the primary lookup key when present so rules can be updated or renamed in place."),
 			"type": schema.StringAttribute{
 				Required:    true,
 				Description: "The rule action: pass, block or reject.",
@@ -115,10 +114,7 @@ func (r *firewallRuleResource) Schema(_ context.Context, _ resource.SchemaReques
 			"destination_port": optionalStringAttribute("Destination port or range (`port` or `start:end`), or port alias.", isPortOrRange()),
 			"descr": schema.StringAttribute{
 				Required:    true,
-				Description: "A unique description. Used to identify the rule; must be unique across all rules.",
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
-				},
+				Description: "Description for the rule. Unique descriptions are recommended; when a pfSense `tracker` ID is present in state, updates and renames happen in place.",
 			},
 			"disabled": schema.BoolAttribute{
 				Optional:    true,
@@ -222,6 +218,38 @@ func (r *firewallRuleResource) payload(plan firewallRuleModel) map[string]any {
 	return p
 }
 
+// isNumericID reports whether s is a non-empty string of ASCII digits,
+// matching pfSense firewall rule tracker IDs (e.g. "1760294442").
+func isNumericID(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// findRule locates a firewall rule by its immutable pfSense tracker when
+// available, falling back to descr (or numeric ID lookup on import).
+func (r *firewallRuleResource) findRule(ctx context.Context, tracker, descr, idAttr string) (any, map[string]any, bool, error) {
+	if tracker != "" {
+		return findByKey(ctx, r.client, firewallRulePlural, "tracker", tracker)
+	}
+	if descr != "" {
+		return findByKey(ctx, r.client, firewallRulePlural, "descr", descr)
+	}
+	if isNumericID(idAttr) {
+		return findByKey(ctx, r.client, firewallRulePlural, "tracker", idAttr)
+	}
+	if idAttr != "" {
+		return findByKey(ctx, r.client, firewallRulePlural, "descr", idAttr)
+	}
+	return nil, nil, false, nil
+}
+
 func (r *firewallRuleResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan firewallRuleModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -229,12 +257,26 @@ func (r *firewallRuleResource) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 
-	payload := r.payload(plan)
-	applyNow(payload)
-	if _, err := r.client.Create(ctx, firewallRuleSingular, payload); err != nil {
+	unlock, err := r.client.LockEndpoint(ctx, firewallRuleSingular)
+	if err != nil {
 		resp.Diagnostics.AddError("failed to create firewall rule", err.Error())
 		return
 	}
+	defer unlock()
+
+	payload := r.payload(plan)
+	applyNow(payload)
+	raw, err := r.client.Create(ctx, firewallRuleSingular, payload)
+	if err != nil {
+		resp.Diagnostics.AddError("failed to create firewall rule", err.Error())
+		return
+	}
+	obj, err := decodeObject(raw)
+	if err != nil {
+		resp.Diagnostics.AddError("failed to create firewall rule", err.Error())
+		return
+	}
+	plan.Tracker = strValue(getString(obj, "tracker"))
 	plan.ID = plan.Descr
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
@@ -246,12 +288,7 @@ func (r *firewallRuleResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 
-	descr := state.Descr.ValueString()
-	if descr == "" {
-		descr = state.ID.ValueString()
-	}
-
-	_, obj, found, err := findByKey(ctx, r.client, firewallRulePlural, "descr", descr)
+	_, obj, found, err := r.findRule(ctx, state.Tracker.ValueString(), state.Descr.ValueString(), state.ID.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("failed to read firewall rule", err.Error())
 		return
@@ -261,55 +298,72 @@ func (r *firewallRuleResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 
-	state.ID = types.StringValue(descr)
-	state.Descr = types.StringValue(descr)
+	tracker := getString(obj, "tracker")
+	descr := getString(obj, "descr")
+	state.Tracker = strValue(tracker)
+	state.Descr = strValue(descr)
+	if descr != nil && *descr != "" {
+		state.ID = types.StringValue(*descr)
+	} else if tracker != nil && *tracker != "" {
+		state.ID = types.StringValue(*tracker)
+	}
 	state.Type = strValue(getString(obj, "type"))
 	state.Interface = strListValue(ctx, getStringSlice(obj, "interface"))
 	state.IPProtocol = strValue(getString(obj, "ipprotocol"))
-	state.Protocol = strValue(getString(obj, "protocol"))
-	state.ICMPType = strListValue(ctx, getStringSlice(obj, "icmptype"))
+	state.Protocol = strValuePreservingNull(state.Protocol, getString(obj, "protocol"))
+	state.ICMPType = strListValuePreservingNull(ctx, state.ICMPType, getStringSlice(obj, "icmptype"))
 	state.Source = strValue(getString(obj, "source"))
-	state.SourcePort = strValue(getString(obj, "source_port"))
+	state.SourcePort = strValuePreservingNull(state.SourcePort, getString(obj, "source_port"))
 	state.Destination = strValue(getString(obj, "destination"))
-	state.DestinationPort = strValue(getString(obj, "destination_port"))
+	state.DestinationPort = strValuePreservingNull(state.DestinationPort, getString(obj, "destination_port"))
 	state.Disabled = boolValue(getBool(obj, "disabled"))
 	state.Log = boolValue(getBool(obj, "log"))
-	state.Dscp = strValue(getString(obj, "dscp"))
-	state.Tag = strValue(getString(obj, "tag"))
+	state.Dscp = strValuePreservingNull(state.Dscp, getString(obj, "dscp"))
+	state.Tag = strValuePreservingNull(state.Tag, getString(obj, "tag"))
 	state.StateType = strValue(getString(obj, "statetype"))
 	state.TCPFlagsAny = boolValue(getBool(obj, "tcp_flags_any"))
-	state.TCPFlagsOutOf = strListValue(ctx, getStringSlice(obj, "tcp_flags_out_of"))
-	state.TCPFlagsSet = strListValue(ctx, getStringSlice(obj, "tcp_flags_set"))
-	state.Gateway = strValue(getString(obj, "gateway"))
-	state.Sched = strValue(getString(obj, "sched"))
-	state.DnPipe = strValue(getString(obj, "dnpipe"))
-	state.PdPipe = strValue(getString(obj, "pdnpipe"))
-	state.DefaultQueue = strValue(getString(obj, "defaultqueue"))
-	state.AckQueue = strValue(getString(obj, "ackqueue"))
+	state.TCPFlagsOutOf = strListValuePreservingNull(ctx, state.TCPFlagsOutOf, getStringSlice(obj, "tcp_flags_out_of"))
+	state.TCPFlagsSet = strListValuePreservingNull(ctx, state.TCPFlagsSet, getStringSlice(obj, "tcp_flags_set"))
+	state.Gateway = strValuePreservingNull(state.Gateway, getString(obj, "gateway"))
+	state.Sched = strValuePreservingNull(state.Sched, getString(obj, "sched"))
+	state.DnPipe = strValuePreservingNull(state.DnPipe, getString(obj, "dnpipe"))
+	state.PdPipe = strValuePreservingNull(state.PdPipe, getString(obj, "pdnpipe"))
+	state.DefaultQueue = strValuePreservingNull(state.DefaultQueue, getString(obj, "defaultqueue"))
+	state.AckQueue = strValuePreservingNull(state.AckQueue, getString(obj, "ackqueue"))
 	state.Quick = boolValue(getBool(obj, "quick"))
-	state.Direction = strValue(getString(obj, "direction"))
+	state.Direction = strValuePreservingNull(state.Direction, getString(obj, "direction"))
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
 func (r *firewallRuleResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan firewallRuleModel
+	var plan, state firewallRuleModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() || r.client == nil {
 		return
 	}
 
-	descr := plan.Descr.ValueString()
-	if descr == "" {
-		descr = plan.ID.ValueString()
+	unlock, err := r.client.LockEndpoint(ctx, firewallRuleSingular)
+	if err != nil {
+		resp.Diagnostics.AddError("failed to update firewall rule", err.Error())
+		return
 	}
+	defer unlock()
 
-	id, _, found, err := findByKey(ctx, r.client, firewallRulePlural, "descr", descr)
+	id, _, found, err := r.findRule(ctx, state.Tracker.ValueString(), state.Descr.ValueString(), state.ID.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("failed to update firewall rule", err.Error())
 		return
 	}
 	if !found {
-		resp.Diagnostics.AddError("firewall rule not found", "rule "+descr+" no longer exists")
+		label := state.Descr.ValueString()
+		if label == "" {
+			label = state.Tracker.ValueString()
+		}
+		if label == "" {
+			label = state.ID.ValueString()
+		}
+		resp.Diagnostics.AddError("firewall rule not found", "rule "+label+" no longer exists")
 		return
 	}
 
@@ -317,11 +371,24 @@ func (r *firewallRuleResource) Update(ctx context.Context, req resource.UpdateRe
 	payload["id"] = id
 	applyNow(payload)
 
-	if _, err := r.client.Update(ctx, firewallRuleSingular, payload); err != nil {
+	raw, err := r.client.Update(ctx, firewallRuleSingular, payload)
+	if err != nil {
 		resp.Diagnostics.AddError("failed to update firewall rule", err.Error())
 		return
 	}
-	plan.ID = types.StringValue(descr)
+	obj, err := decodeObject(raw)
+	if err != nil {
+		resp.Diagnostics.AddError("failed to update firewall rule", err.Error())
+		return
+	}
+	if plan.Tracker.IsUnknown() {
+		plan.Tracker = strValue(getString(obj, "tracker"))
+	}
+	if plan.Descr.ValueString() != "" {
+		plan.ID = plan.Descr
+	} else if !plan.Tracker.IsNull() && !plan.Tracker.IsUnknown() {
+		plan.ID = plan.Tracker
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -332,12 +399,14 @@ func (r *firewallRuleResource) Delete(ctx context.Context, req resource.DeleteRe
 		return
 	}
 
-	descr := state.Descr.ValueString()
-	if descr == "" {
-		descr = state.ID.ValueString()
+	unlock, err := r.client.LockEndpoint(ctx, firewallRuleSingular)
+	if err != nil {
+		resp.Diagnostics.AddError("failed to delete firewall rule", err.Error())
+		return
 	}
+	defer unlock()
 
-	id, _, found, err := findByKey(ctx, r.client, firewallRulePlural, "descr", descr)
+	id, _, found, err := r.findRule(ctx, state.Tracker.ValueString(), state.Descr.ValueString(), state.ID.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("failed to delete firewall rule", err.Error())
 		return
