@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -217,4 +219,139 @@ func TestNewRejectsBadURL(t *testing.T) {
 	if _, err := New(Config{URL: "ftp://nope"}); err == nil {
 		t.Fatal("expected error for non-http(s) URL")
 	}
+}
+
+func TestClientRetriesDispatcherBusy(t *testing.T) {
+	var attempts int
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		if attempts < 3 {
+			writeJSON(t, w, 503, map[string]any{
+				"code":        503,
+				"status":      "service unavailable",
+				"response_id": "DISPATCHER_TOO_MANY_QUEUED_PROCESSES",
+				"message":     "Dispatcher allows for a maximum of `10` processes to be queued at once",
+			})
+			return
+		}
+		writeJSON(t, w, 200, envelope(map[string]any{"id": 1}))
+	})
+	c, err := New(Config{URL: srv.URL, APIKey: "k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.retryBaseDelay = time.Millisecond
+	c.retryMaxDelay = 2 * time.Millisecond
+
+	if _, err := c.Update(context.Background(), "/api/v2/firewall/rule", map[string]any{"id": 1, "apply": true}); err != nil {
+		t.Fatalf("expected retry to succeed, got: %v", err)
+	}
+	if attempts != 3 {
+		t.Errorf("attempts = %d, want 3", attempts)
+	}
+}
+
+func TestClientBoundsConcurrentWrites(t *testing.T) {
+	var inFlight, maxSeen atomic.Int32
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxSeen.Load()
+			if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+		inFlight.Add(-1)
+		writeJSON(t, w, 200, envelope(map[string]any{"id": 1}))
+	})
+	c, err := New(Config{URL: srv.URL, APIKey: "k", MaxConcurrentWrites: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 9; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := c.Update(context.Background(), "/api/v2/firewall/rule", map[string]any{"id": 1}); err != nil {
+				t.Errorf("Update failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := maxSeen.Load(); got > 3 {
+		t.Errorf("max concurrent writes = %d, want <= 3", got)
+	}
+	if got := maxSeen.Load(); got < 2 {
+		t.Errorf("max concurrent writes = %d, expected parallel writes (> 1)", got)
+	}
+}
+
+func TestClientDefaultSerializesWrites(t *testing.T) {
+	var inFlight, maxSeen atomic.Int32
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxSeen.Load()
+			if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+		inFlight.Add(-1)
+		writeJSON(t, w, 200, envelope(map[string]any{"id": 1}))
+	})
+	c, err := New(Config{URL: srv.URL, APIKey: "k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := c.Update(context.Background(), "/api/v2/firewall/rule", map[string]any{"id": 1}); err != nil {
+				t.Errorf("Update failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := maxSeen.Load(); got != 1 {
+		t.Errorf("default max concurrent writes = %d, want 1", got)
+	}
+}
+
+func TestClientLockEndpoint(t *testing.T) {
+	c, err := New(Config{URL: "https://example.invalid", APIKey: "k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unlockA, err := c.LockEndpoint(context.Background(), "/api/v2/firewall/rule")
+	if err != nil {
+		t.Fatalf("LockEndpoint(a): %v", err)
+	}
+
+	// A different endpoint key must not block.
+	unlockB, err := c.LockEndpoint(context.Background(), "/api/v2/firewall/alias")
+	if err != nil {
+		t.Fatalf("LockEndpoint(b): %v", err)
+	}
+	unlockB()
+
+	// Same endpoint key must respect context cancellation while held.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := c.LockEndpoint(ctx, "/api/v2/firewall/rule"); err == nil {
+		t.Fatal("expected LockEndpoint on held key to fail when ctx expires")
+	}
+
+	// Releasing lets the next caller acquire it.
+	unlockA()
+	unlockA2, err := c.LockEndpoint(context.Background(), "/api/v2/firewall/rule")
+	if err != nil {
+		t.Fatalf("LockEndpoint(a) after unlock: %v", err)
+	}
+	unlockA2()
 }

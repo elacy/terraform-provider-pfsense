@@ -34,6 +34,23 @@ const (
 
 	// jwtEndpoint issues a signed JWT when called with Basic auth.
 	jwtEndpoint = "/api/v2/auth/jwt"
+
+	// dispatcherRetryMax is how many times a request is retried when pfSense's
+	// async apply dispatcher queue is full (HTTP 503
+	// DISPATCHER_TOO_MANY_QUEUED_PROCESSES).
+	dispatcherRetryMax = 30
+
+	// dispatcherRetryBaseDelay is the initial wait before retrying a
+	// dispatcher-busy 503; it backs off up to dispatcherRetryMaxDelay.
+	dispatcherRetryBaseDelay = 2 * time.Second
+	dispatcherRetryMaxDelay  = 10 * time.Second
+
+	// defaultMaxConcurrentWrites serializes mutating requests by default.
+	// pfSense's REST API reads and rewrites the full /cf/conf/config.xml on
+	// each mutation without cross-request read-modify-write locking, so
+	// concurrent PATCH/POST/DELETE calls silently clobber each other while
+	// still returning HTTP 200. Reads (GET/HEAD) remain unbounded.
+	defaultMaxConcurrentWrites = 1
 )
 
 // Config holds the connection and authentication settings for the client.
@@ -52,16 +69,51 @@ type Config struct {
 	SkipTLSVerify bool
 	// Timeout overrides the default request timeout.
 	Timeout time.Duration
+	// MaxConcurrentWrites bounds concurrent mutating requests (POST/PATCH/PUT/DELETE).
+	// Defaults to 1 when unset or <= 0 to avoid pfSense config.xml lost updates.
+	MaxConcurrentWrites int
 }
 
 // Client is a thread-safe HTTP client for the pfSense REST API v2.
 type Client struct {
-	cfg      Config
-	http     *http.Client
-	baseURL  *url.URL
-	jwtMu    sync.Mutex
-	jwtToken string
-	jwtAt    time.Time
+	cfg            Config
+	http           *http.Client
+	baseURL        *url.URL
+	jwtMu          sync.Mutex
+	jwtToken       string
+	jwtAt          time.Time
+	writeSem       chan struct{}
+	endpointMu     sync.Mutex
+	endpointLocks  map[string]chan struct{}
+	retryBaseDelay time.Duration
+	retryMaxDelay  time.Duration
+}
+
+// LockEndpoint acquires an exclusive per-endpoint lock (respecting ctx) and
+// returns an unlock function. Use this to keep natural-key lookup + array-index
+// mutation (PATCH/DELETE) atomic on array-indexed pfSense endpoints such as
+// firewall rules, where a concurrent delete shifts array indices.
+//
+// Lock ordering: callers must acquire LockEndpoint before calling Do (which
+// acquires writeSem); Do never calls LockEndpoint.
+func (c *Client) LockEndpoint(ctx context.Context, key string) (func(), error) {
+	c.endpointMu.Lock()
+	if c.endpointLocks == nil {
+		c.endpointLocks = make(map[string]chan struct{})
+	}
+	sem, ok := c.endpointLocks[key]
+	if !ok {
+		sem = make(chan struct{}, 1)
+		c.endpointLocks[key] = sem
+	}
+	c.endpointMu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // New constructs a Client from cfg. It validates and normalises the base URL.
@@ -81,10 +133,17 @@ func New(cfg Config) (*Client, error) {
 	if cfg.SkipTLSVerify {
 		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // opt-in via provider config
 	}
+	maxWrites := cfg.MaxConcurrentWrites
+	if maxWrites <= 0 {
+		maxWrites = defaultMaxConcurrentWrites
+	}
 	return &Client{
-		cfg:     cfg,
-		baseURL: baseURL,
-		http:    &http.Client{Timeout: timeout, Transport: transport},
+		cfg:            cfg,
+		baseURL:        baseURL,
+		http:           &http.Client{Timeout: timeout, Transport: transport},
+		writeSem:       make(chan struct{}, maxWrites),
+		retryBaseDelay: dispatcherRetryBaseDelay,
+		retryMaxDelay:  dispatcherRetryMaxDelay,
 	}, nil
 }
 
@@ -166,7 +225,57 @@ func (c *Client) Do(ctx context.Context, method, path string, query Query, body 
 		}
 	}
 
-	resp, err := c.doOnce(ctx, method, reqURL.String(), bodyBytes)
+	// Bound concurrent mutating requests (POST/PATCH/PUT/DELETE) so Terraform
+	// stays parallel without saturating pfSense's 10-process apply dispatcher.
+	if method != http.MethodGet && method != http.MethodHead && c.writeSem != nil {
+		select {
+		case c.writeSem <- struct{}{}:
+			defer func() { <-c.writeSem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	delay := c.retryBaseDelay
+	if delay <= 0 {
+		delay = dispatcherRetryBaseDelay
+	}
+	maxDelay := c.retryMaxDelay
+	if maxDelay <= 0 {
+		maxDelay = dispatcherRetryMaxDelay
+	}
+
+	var resp *Response
+	for attempt := 0; ; attempt++ {
+		resp, err = c.doWithJWTRetry(ctx, method, path, reqURL.String(), bodyBytes)
+		if err == nil {
+			return resp, nil
+		}
+		if !isDispatcherBusy(err) || attempt >= dispatcherRetryMax {
+			return nil, err
+		}
+		tflog.Debug(ctx, "pfSense dispatcher queue full; retrying after backoff", map[string]any{
+			"path":    path,
+			"attempt": attempt + 1,
+			"delay":   delay.String(),
+		})
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		delay *= 2
+		if delay > maxDelay {
+			delay = maxDelay
+		}
+	}
+}
+
+// doWithJWTRetry executes a single request, refreshing a stale JWT once on 401.
+func (c *Client) doWithJWTRetry(ctx context.Context, method, path, fullURL string, bodyBytes []byte) (*Response, error) {
+	resp, err := c.doOnce(ctx, method, fullURL, bodyBytes)
 	if err != nil {
 		// Recoverable auth failure: refresh JWT and retry exactly once.
 		if c.cfg.UseJWT && c.isAuthError(err) {
@@ -175,7 +284,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query Query, body 
 			if jerr := c.issueJWT(ctx); jerr != nil {
 				return nil, jerr
 			}
-			resp, err = c.doOnce(ctx, method, reqURL.String(), bodyBytes)
+			resp, err = c.doOnce(ctx, method, fullURL, bodyBytes)
 		}
 		if err != nil {
 			return nil, err
@@ -429,6 +538,18 @@ func isNotFound(err error) bool {
 		return apiErr.StatusCode == http.StatusNotFound ||
 			apiErr.Code == http.StatusNotFound ||
 			apiErr.ResponseID == "NOT_FOUND"
+	}
+	return false
+}
+
+// isDispatcherBusy reports whether err is pfSense's transient HTTP 503
+// DISPATCHER_TOO_MANY_QUEUED_PROCESSES error, which clears once in-flight
+// background apply jobs finish draining.
+func isDispatcherBusy(err error) bool {
+	var apiErr *APIError
+	if asAPIError(err, &apiErr) {
+		return (apiErr.StatusCode == http.StatusServiceUnavailable || apiErr.Code == http.StatusServiceUnavailable) &&
+			apiErr.ResponseID == "DISPATCHER_TOO_MANY_QUEUED_PROCESSES"
 	}
 	return false
 }
