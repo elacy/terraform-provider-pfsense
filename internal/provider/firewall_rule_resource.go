@@ -8,6 +8,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
@@ -59,6 +61,7 @@ type firewallRuleModel struct {
 	PdPipe          types.String `tfsdk:"pdnpipe"`
 	DefaultQueue    types.String `tfsdk:"defaultqueue"`
 	AckQueue        types.String `tfsdk:"ackqueue"`
+	Floating        types.Bool   `tfsdk:"floating"`
 	Quick           types.Bool   `tfsdk:"quick"`
 	Direction       types.String `tfsdk:"direction"`
 }
@@ -174,6 +177,15 @@ func (r *firewallRuleResource) Schema(_ context.Context, _ resource.SchemaReques
 				Optional:    true,
 				Description: "ACK queue name for the limiter.",
 			},
+			"floating": schema.BoolAttribute{
+				Optional:    true,
+				Description: "Create a floating rule. Changing the effective value replaces the rule.",
+				PlanModifiers: []planmodifier.Bool{
+					boolplanmodifier.RequiresReplaceIf(func(_ context.Context, req planmodifier.BoolRequest, resp *boolplanmodifier.RequiresReplaceIfFuncResponse) {
+						resp.RequiresReplace = req.StateValue.ValueBool() != req.PlanValue.ValueBool()
+					}, "Changing floating mode requires replacement.", "Changing floating mode requires replacement."),
+				},
+			},
 			"quick": schema.BoolAttribute{
 				Optional:    true,
 				Description: "Apply the rule immediately and stop processing subsequent rules on match.",
@@ -265,6 +277,8 @@ func (r *firewallRuleResource) Create(ctx context.Context, req resource.CreateRe
 	defer unlock()
 
 	payload := r.payload(plan)
+	// pfSense only accepts the floating flag on creation.
+	setBool(payload, "floating", plan.Floating)
 	applyNow(payload)
 	raw, err := r.client.Create(ctx, firewallRuleSingular, payload)
 	if err != nil {
@@ -316,12 +330,12 @@ func (r *firewallRuleResource) Read(ctx context.Context, req resource.ReadReques
 	state.SourcePort = strValuePreservingNull(state.SourcePort, getString(obj, "source_port"))
 	state.Destination = strValue(getString(obj, "destination"))
 	state.DestinationPort = strValuePreservingNull(state.DestinationPort, getString(obj, "destination_port"))
-	state.Disabled = boolValue(getBool(obj, "disabled"))
-	state.Log = boolValue(getBool(obj, "log"))
+	state.Disabled = boolValuePreservingNullDefault(state.Disabled, getBool(obj, "disabled"), false)
+	state.Log = boolValuePreservingNullDefault(state.Log, getBool(obj, "log"), false)
 	state.Dscp = strValuePreservingNull(state.Dscp, getString(obj, "dscp"))
 	state.Tag = strValuePreservingNull(state.Tag, getString(obj, "tag"))
-	state.StateType = strValue(getString(obj, "statetype"))
-	state.TCPFlagsAny = boolValue(getBool(obj, "tcp_flags_any"))
+	state.StateType = strValuePreservingNullDefault(state.StateType, getString(obj, "statetype"), "keep state")
+	state.TCPFlagsAny = boolValuePreservingNullDefault(state.TCPFlagsAny, getBool(obj, "tcp_flags_any"), false)
 	state.TCPFlagsOutOf = strListValuePreservingNull(ctx, state.TCPFlagsOutOf, getStringSlice(obj, "tcp_flags_out_of"))
 	state.TCPFlagsSet = strListValuePreservingNull(ctx, state.TCPFlagsSet, getStringSlice(obj, "tcp_flags_set"))
 	state.Gateway = strValuePreservingNull(state.Gateway, getString(obj, "gateway"))
@@ -330,8 +344,14 @@ func (r *firewallRuleResource) Read(ctx context.Context, req resource.ReadReques
 	state.PdPipe = strValuePreservingNull(state.PdPipe, getString(obj, "pdnpipe"))
 	state.DefaultQueue = strValuePreservingNull(state.DefaultQueue, getString(obj, "defaultqueue"))
 	state.AckQueue = strValuePreservingNull(state.AckQueue, getString(obj, "ackqueue"))
-	state.Quick = boolValue(getBool(obj, "quick"))
-	state.Direction = strValuePreservingNull(state.Direction, getString(obj, "direction"))
+	// The API can omit false. Preserve an explicitly configured false on refresh.
+	floating := getBool(obj, "floating")
+	if floating == nil {
+		floating = new(bool)
+	}
+	state.Floating = boolValuePreservingNullDefault(state.Floating, floating, false)
+	state.Quick = boolValuePreservingNullDefault(state.Quick, getBool(obj, "quick"), false)
+	state.Direction = strValuePreservingNullDefault(state.Direction, getString(obj, "direction"), "any")
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 

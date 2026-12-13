@@ -132,6 +132,7 @@ func (p *pfsenseProvider) Resources(_ context.Context) []func() resource.Resourc
 		NewSystemGroupResource,
 		NewSystemCAResource,
 		NewSystemCertificateResource,
+		NewSystemCertificateGeneratedResource,
 		NewSystemTunableResource,
 		NewSystemHostnameResource,
 		NewSystemDNSResource,
@@ -199,6 +200,9 @@ func (p *pfsenseProvider) DataSources(_ context.Context) []func() datasource.Dat
 		NewFirewallAliasesDataSource,
 		NewInterfacesDataSource,
 		NewRoutingGatewaysDataSource,
+		NewSystemCADataSource,
+		NewSystemCAsDataSource,
+		NewSystemCertificateDataSource,
 		NewSystemCertificatesDataSource,
 	}
 }

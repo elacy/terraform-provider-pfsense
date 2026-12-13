@@ -586,3 +586,33 @@ resource "pfsense_firewall_rule" "pinned_tag" {
 		},
 	})
 }
+
+func TestPreservingNullDefaults(t *testing.T) {
+	sDef := "keep state"
+	sCustom := "sloppy state"
+	if got := strValuePreservingNullDefault(types.StringNull(), &sDef, "keep state"); !got.IsNull() {
+		t.Errorf("strValuePreservingNullDefault(null, default) = %v, want null", got)
+	}
+	if got := strValuePreservingNullDefault(types.StringNull(), &sCustom, "keep state"); got.ValueString() != sCustom {
+		t.Errorf("strValuePreservingNullDefault(null, custom) = %v, want %q", got, sCustom)
+	}
+	if got := strValuePreservingNullDefault(types.StringValue("keep state"), &sDef, "keep state"); got.ValueString() != sDef {
+		t.Errorf("strValuePreservingNullDefault(pinned, default) = %v, want %q", got, sDef)
+	}
+
+	bFalse, bTrue := false, true
+	if got := boolValuePreservingNullDefault(types.BoolNull(), &bFalse, false); !got.IsNull() {
+		t.Errorf("boolValuePreservingNullDefault(null, false, false) = %v, want null", got)
+	}
+	if got := boolValuePreservingNullDefault(types.BoolNull(), &bTrue, false); !got.ValueBool() {
+		t.Errorf("boolValuePreservingNullDefault(null, true, false) = %v, want true", got)
+	}
+
+	iDef, iCustom := int64(300), int64(0)
+	if got := intValuePreservingNullDefault(types.Int64Null(), &iDef, 300); !got.IsNull() {
+		t.Errorf("intValuePreservingNullDefault(null, 300, 300) = %v, want null", got)
+	}
+	if got := intValuePreservingNullDefault(types.Int64Null(), &iCustom, 300); got.ValueInt64() != 0 {
+		t.Errorf("intValuePreservingNullDefault(null, 0, 300) = %v, want 0", got)
+	}
+}

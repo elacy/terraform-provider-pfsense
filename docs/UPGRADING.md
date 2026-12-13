@@ -187,20 +187,13 @@ value that cannot be represented in v2, and sections 4.8–4.9 cover the two
 remaining upgrade-blocking errors (a `pfsense_unbound_host_override` host
 override with no domain, and a non-numeric `mss`/`subnet_v6`).
 
-### 4.1 Floating rules are no longer modelled
+### 4.1 Floating rules
 
-There is no `floating` attribute in v2.
-
-- `floating = false` (the v1 default) → migrated normally.
-- `floating = true` → the StateUpgrader emits a **warning** and the floating
-  attribute is dropped. You must re-create these rules outside of Terraform, or
-  as a separate resource type if one is added later.
-
-Check for affected rules before upgrading:
-
-```bash
-terraform state pull | grep -A3 '"floating": *true'
-```
+Starting with v2.2.0, keep `floating = true` in the configuration for floating
+rules. The state upgrader preserves true and treats false as the default.
+Changing between interface and floating rules requires replacement because
+the REST API only accepts this setting at creation. Review the refreshed plan
+before applying, especially if you previously upgraded through v2.0 or v2.1.
 
 ### 4.2 `description` is now the resource identity — and is mandatory
 

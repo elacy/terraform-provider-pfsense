@@ -283,6 +283,15 @@ func strValuePreservingNull(prior types.String, s *string) types.String {
 	return strValue(s)
 }
 
+// strValuePreservingNullDefault wraps a *string into a framework String,
+// preserving a null prior state when the API echoes the field's default value.
+func strValuePreservingNullDefault(prior types.String, s *string, def string) types.String {
+	if (s == nil || *s == def) && (prior.IsNull() || prior.IsUnknown()) {
+		return types.StringNull()
+	}
+	return strValue(s)
+}
+
 // boolValue wraps a *bool into a framework Bool.
 func boolValue(b *bool) types.Bool {
 	if b == nil {
@@ -291,12 +300,30 @@ func boolValue(b *bool) types.Bool {
 	return types.BoolValue(*b)
 }
 
+// boolValuePreservingNullDefault wraps a *bool into a framework Bool,
+// preserving a null prior state when the API echoes the field's default value.
+func boolValuePreservingNullDefault(prior types.Bool, b *bool, def bool) types.Bool {
+	if (b == nil || *b == def) && (prior.IsNull() || prior.IsUnknown()) {
+		return types.BoolNull()
+	}
+	return boolValue(b)
+}
+
 // intValue wraps an *int64 into a framework Int64.
 func intValue(i *int64) types.Int64 {
 	if i == nil {
 		return types.Int64Null()
 	}
 	return types.Int64Value(*i)
+}
+
+// intValuePreservingNullDefault wraps an *int64 into a framework Int64,
+// preserving a null prior state when the API echoes the field's default value.
+func intValuePreservingNullDefault(prior types.Int64, i *int64, def int64) types.Int64 {
+	if (i == nil || *i == def) && (prior.IsNull() || prior.IsUnknown()) {
+		return types.Int64Null()
+	}
+	return intValue(i)
 }
 
 // strListValue wraps []string into a framework List of String.

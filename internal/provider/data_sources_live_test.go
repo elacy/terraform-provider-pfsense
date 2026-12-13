@@ -53,3 +53,9 @@ func TestAccRoutingGatewaysDataSourceLive(t *testing.T) {
 func TestAccSystemCertificatesDataSourceLive(t *testing.T) {
 	testAccDataSourceLive(t, "pfsense_system_certificates", "certificates", 0)
 }
+
+// TestAccSystemCAsDataSourceLive reads the CA store. Its contents vary per box,
+// so no minimum is asserted.
+func TestAccSystemCAsDataSourceLive(t *testing.T) {
+	testAccDataSourceLive(t, "pfsense_system_cas", "cas", 0)
+}

@@ -298,36 +298,18 @@ func TestRuleModelV0ToCurrentZeroValueNormalisation(t *testing.T) {
 	}
 }
 
-func TestRuleModelV0ToCurrentFloatingWarning(t *testing.T) {
-	ctx := context.Background()
-
-	// floating=true produces a warning; the attribute itself is dropped.
-	prior := firewallRuleModelV0{
-		Type:        types.StringValue("pass"),
-		Interface:   types.ListValueMust(types.StringType, []attr.Value{types.StringValue("wan")}),
-		Description: types.StringValue("allow web"),
-		Floating:    types.BoolValue(true),
-	}
-
-	_, diags := prior.toCurrent(ctx)
-	if diags.HasError() {
-		t.Fatalf("unexpected error diagnostics: %s", diags)
-	}
-	if len(diags) != 1 {
-		t.Fatalf("diags = %d entries, want 1 warning (floating)", len(diags))
-	}
-	if got := diags[0].Severity().String(); got != "Warning" {
-		t.Errorf("diag severity = %s, want Warning", got)
-	}
-
-	// floating=false/absent must be dropped silently.
-	prior.Floating = types.BoolValue(false)
-	_, diags = prior.toCurrent(ctx)
-	if diags.HasError() {
-		t.Fatalf("unexpected error diagnostics: %s", diags)
-	}
-	if len(diags) != 0 {
-		t.Fatalf("diags = %d entries, want none for a non-floating rule: %s", len(diags), diags)
+func TestRuleModelV0ToCurrentFloating(t *testing.T) {
+	for _, value := range []types.Bool{types.BoolValue(true), types.BoolValue(false), types.BoolNull()} {
+		prior := firewallRuleModelV0{
+			Type:        types.StringValue("pass"),
+			Interface:   types.ListValueMust(types.StringType, []attr.Value{types.StringValue("wan")}),
+			Description: types.StringValue("allow web"),
+			Floating:    value,
+		}
+		cur, diags := prior.toCurrent(context.Background())
+		if len(diags) != 0 || cur.Floating.IsNull() == value.ValueBool() || cur.Floating.ValueBool() != value.ValueBool() {
+			t.Fatalf("floating %v migrated to %v with diagnostics %v", value, cur.Floating, diags)
+		}
 	}
 }
 

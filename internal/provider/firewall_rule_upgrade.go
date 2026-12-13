@@ -179,7 +179,7 @@ func (r *firewallRuleResource) upgradeStateV0To1(ctx context.Context, req resour
 //	schedule   -> sched
 //	state_type -> statetype
 //	tcp_flag   -> tcp_flags_set + tcp_flags_out_of + tcp_flags_any (split)
-//	floating   -> DROPPED (warning when true)
+//	floating   -> floating (false becomes null)
 //
 // Optional strings go through emptyToNull and the optional bools (disabled,
 // log, quick) through falseToNull, so the SDKv2 "" / false zero values do not
@@ -212,17 +212,9 @@ func (m firewallRuleModelV0) toCurrent(ctx context.Context) (firewallRuleModel, 
 		PdPipe:          emptyToNull(m.PdPipe),
 		DefaultQueue:    emptyToNull(m.DefaultQueue),
 		AckQueue:        emptyToNull(m.AckQueue),
+		Floating:        falseToNull(m.Floating),
 		Quick:           falseToNull(m.Quick),
 		Direction:       emptyToNull(m.Direction),
-	}
-
-	// floating has no v1 equivalent: warn when the old rule was floating,
-	// drop silently otherwise.
-	if m.Floating.ValueBool() {
-		diags.AddWarning(
-			"Floating firewall rule not carried over",
-			"The pfsense_firewall_rule resource in this provider version no longer supports floating rules. The rule has been migrated without its floating setting; review and reconfigure it as a non-floating rule.",
-		)
 	}
 
 	// The v0 provider accepted ip_protocol = "inet46" (dual stack); the v1
