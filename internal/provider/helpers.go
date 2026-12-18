@@ -64,6 +64,45 @@ func findByKeys(ctx context.Context, c *client.Client, pluralPath string, filter
 	return nil, nil, false, nil
 }
 
+// findOneByKeys is findByKeys for natural keys that must identify exactly one
+// object. Where findByKeys returns the first match, this fails when several
+// objects match: acting on an arbitrary one would read, update or delete the
+// wrong object.
+func findOneByKeys(ctx context.Context, c *client.Client, pluralPath string, filters map[string]string) (id any, raw map[string]any, found bool, err error) {
+	items, err := c.List(ctx, pluralPath, nil)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	var match map[string]any
+	for _, item := range items {
+		var obj map[string]any
+		if err := json.Unmarshal(item, &obj); err != nil {
+			return nil, nil, false, fmt.Errorf("decoding object: %w", err)
+		}
+		if !matchesKeys(obj, filters) {
+			continue
+		}
+		if match != nil {
+			return nil, nil, false, fmt.Errorf("more than one object in %s matches %v; the key must identify a single object", pluralPath, filters)
+		}
+		match = obj
+	}
+	if match == nil {
+		return nil, nil, false, nil
+	}
+	return match["id"], match, true, nil
+}
+
+// matchesKeys reports whether obj has the given value for every field in filters.
+func matchesKeys(obj map[string]any, filters map[string]string) bool {
+	for k, v := range filters {
+		if objectKey(obj, k) != v {
+			return false
+		}
+	}
+	return true
+}
+
 // findByKeyInParent lists pluralPath scoped to a parent (parent_id query param)
 // and keyField__exact=keyValue, returning the first matching object. Used for
 // parent-child resources where the natural key is only unique within a parent.
