@@ -138,15 +138,16 @@ func TestAccFirewallRuleResourceLive(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // Port forwards have no unique description in the API; the resource keys them
-// on interface|protocol|destination|target, which is also the Terraform ID and
-// the import ID.
+// on interface|protocol|destination|destination_port, which is also the
+// Terraform ID and the import ID.
 const (
 	testAccLivePortForwardIface       = "wan"
 	testAccLivePortForwardProtocol    = "tcp"
 	testAccLivePortForwardDestination = "198.51.100.20"
+	testAccLivePortForwardPort        = "8080"
 	testAccLivePortForwardTarget      = "10.99.0.50"
 	testAccLivePortForwardID          = testAccLivePortForwardIface + "|" + testAccLivePortForwardProtocol + "|" +
-		testAccLivePortForwardDestination + "|" + testAccLivePortForwardTarget
+		testAccLivePortForwardDestination + "|" + testAccLivePortForwardPort
 	testAccLivePortForwardDescr = "tftest_live_port_forward"
 )
 
@@ -156,10 +157,10 @@ func testAccNATPortForwardExists() (bool, error) {
 		return false, fmt.Errorf("building verification client: %w", err)
 	}
 	_, _, found, err := findByKeys(context.Background(), c, firewallNATPortForwardPlural, map[string]string{
-		"interface":   testAccLivePortForwardIface,
-		"protocol":    testAccLivePortForwardProtocol,
-		"destination": testAccLivePortForwardDestination,
-		"target":      testAccLivePortForwardTarget,
+		"interface":        testAccLivePortForwardIface,
+		"protocol":         testAccLivePortForwardProtocol,
+		"destination":      testAccLivePortForwardDestination,
+		"destination_port": testAccLivePortForwardPort,
 	})
 	if err != nil {
 		return false, fmt.Errorf("looking up NAT port forward %q: %w", testAccLivePortForwardID, err)
@@ -195,8 +196,7 @@ func testAccCheckNATPortForwardAbsent() resource.TestCheckFunc {
 // testAccNATPortForwardLiveConfig renders the port forward config for one step.
 // `ipprotocol` and the three booleans are set explicitly because the API
 // defaults them and echoes the defaults back on every read. `associated_rule_id`
-// is deliberately left unset: the API reports it as null on read, so pinning it
-// to the empty string it accepts on write would leave a permanent diff.
+// is left unset, so the resource adopts whatever link the API reports.
 func testAccNATPortForwardLiveConfig(localPort, descr string) string {
 	return testAccProviderConfig() + fmt.Sprintf(`
 resource "pfsense_firewall_nat_port_forward" "live" {
@@ -205,7 +205,7 @@ resource "pfsense_firewall_nat_port_forward" "live" {
   protocol           = %q
   source             = "any"
   destination        = %q
-  destination_port   = "8080"
+  destination_port   = %q
   target             = %q
   local_port         = %q
   descr              = %q
@@ -214,7 +214,7 @@ resource "pfsense_firewall_nat_port_forward" "live" {
   nosync             = false
 }
 `, testAccLivePortForwardIface, testAccLivePortForwardProtocol, testAccLivePortForwardDestination,
-		testAccLivePortForwardTarget, localPort, descr)
+		testAccLivePortForwardPort, testAccLivePortForwardTarget, localPort, descr)
 }
 
 func TestAccFirewallNATPortForwardResourceLive(t *testing.T) {
@@ -239,8 +239,8 @@ func TestAccFirewallNATPortForwardResourceLive(t *testing.T) {
 			},
 			{
 				// Every key component (interface, protocol, destination,
-				// target) is identical; only the forwarded port and the
-				// description change.
+				// destination port) is identical; only the forwarded port and
+				// the description change.
 				Config: testAccNATPortForwardLiveConfig("9090", testAccLivePortForwardDescr+" (updated)"),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("pfsense_firewall_nat_port_forward.live", "id", testAccLivePortForwardID),

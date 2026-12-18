@@ -2,16 +2,20 @@ package provider
 
 import (
 	"context"
+	"reflect"
 	"strings"
 
 	"github.com/elacy/terraform-provider-pfsense/v2/internal/client"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -24,10 +28,16 @@ type firewallNATPortForwardResource struct{ client *client.Client }
 var _ resource.Resource = (*firewallNATPortForwardResource)(nil)
 var _ resource.ResourceWithConfigure = (*firewallNATPortForwardResource)(nil)
 var _ resource.ResourceWithImportState = (*firewallNATPortForwardResource)(nil)
+var _ resource.ResourceWithModifyPlan = (*firewallNATPortForwardResource)(nil)
 
 const (
 	firewallNATPortForwardPlural   = "/api/v2/firewall/nat/port_forwards"
 	firewallNATPortForwardSingular = "/api/v2/firewall/nat/port_forward"
+
+	// associatedRuleNew is the associated_rule_id keyword that asks pfSense to
+	// create a linked pass rule alongside a new port forward. pfSense replaces
+	// it with the generated ID of that rule, and only honours it on create.
+	associatedRuleNew = "new"
 )
 
 type firewallNATPortForwardModel struct {
@@ -53,6 +63,38 @@ type firewallNATPortForwardModel struct {
 	UpdatedBy        types.String `tfsdk:"updated_by"`
 }
 
+// portForwardKey is the natural key of a port forward. pfSense addresses rules
+// by array index, which shifts as rules are added and removed, so the resource
+// locates its rule by these fields instead. The destination port is part of
+// the key because forwards to one host commonly share every other field.
+type portForwardKey struct {
+	Interface       string
+	Protocol        string
+	Destination     string
+	DestinationPort string
+}
+
+// portForwardKeyOf returns the key of the rule m describes. After an import
+// only the ID is known, so the key is parsed from it.
+func portForwardKeyOf(m firewallNATPortForwardModel) portForwardKey {
+	if m.Interface.ValueString() == "" {
+		parts := splitKeyN(m.ID.ValueString(), 4)
+		return portForwardKey{Interface: parts[0], Protocol: parts[1], Destination: parts[2], DestinationPort: parts[3]}
+	}
+	return portForwardKey{
+		Interface:       m.Interface.ValueString(),
+		Protocol:        m.Protocol.ValueString(),
+		Destination:     m.Destination.ValueString(),
+		DestinationPort: m.DestinationPort.ValueString(),
+	}
+}
+
+// String renders the key as the resource ID and import ID:
+// interface|protocol|destination|destination_port.
+func (k portForwardKey) String() string {
+	return strings.Join([]string{k.Interface, k.Protocol, k.Destination, k.DestinationPort}, "|")
+}
+
 func NewFirewallNATPortForwardResource() resource.Resource { return &firewallNATPortForwardResource{} }
 
 func (r *firewallNATPortForwardResource) Metadata(_ context.Context, _ resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -63,7 +105,8 @@ func (r *firewallNATPortForwardResource) Configure(ctx context.Context, req reso
 }
 func (r *firewallNATPortForwardResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Manages a firewall NAT port forward rule. Identified by the combination of `interface`, `protocol`, `destination` and `target`.",
+		Description: "Manages a firewall NAT port forward rule. Identified by `interface`, `protocol`, `destination` and " +
+			"`destination_port`; the import ID joins them with `|`, e.g. `wan|tcp|wan:ip|443`.",
 		Attributes: map[string]schema.Attribute{
 			"id": computedIDAttribute(),
 			"interface": schema.StringAttribute{
@@ -93,48 +136,79 @@ func (r *firewallNATPortForwardResource) Schema(_ context.Context, _ resource.Sc
 					stringplanmodifier.RequiresReplace(),
 				},
 			},
-			"destination_port": optionalStringAttribute("The destination port this port forward rule applies to.", isPortOrRange()),
-			"target": schema.StringAttribute{
-				Required:    true,
-				Description: "The IP address or alias of the internal host to forward matching traffic to.",
+			"destination_port": optionalStringAttribute("The destination port this port forward rule applies to. A range is written `first:last`.", isPortOrRange()),
+			"target":           requiredStringAttribute("The IP address or alias of the internal host to forward matching traffic to."),
+			"local_port":       requiredStringAttribute("The port on the internal host to forward matching traffic to."),
+			"disabled":         optionalBoolAttribute("Disable this port forward rule."),
+			"nordr":            optionalBoolAttribute("Disable redirection for traffic matching this rule."),
+			"nosync":           optionalBoolAttribute("Prevent this rule from being synced to non-primary CARP members."),
+			"descr":            optionalStringAttribute("A description for this port forward rule."),
+			"natreflection":    enumAttribute("NAT reflection mode for this rule: enable, disable or purenat.", "enable", "disable", "purenat"),
+			"associated_rule_id": schema.StringAttribute{
+				Optional: true,
+				Computed: true,
+				Description: "The firewall rule linked to this port forward. `new` creates a pass rule that pfSense keeps " +
+					"in step with the port forward, `pass` passes matching traffic without a rule, an empty string links " +
+					"no rule, and any other value is the `associated_rule_id` of an existing firewall rule. When unset, " +
+					"the current link is kept. Setting `new` on a port forward that has no linked rule replaces it, " +
+					"because pfSense only creates linked rules when a port forward is created.",
 				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
+					stringplanmodifier.UseStateForUnknown(),
+					requiresReplaceToLinkNewRule{},
 				},
 			},
-			"local_port":         requiredStringAttribute("The port on the internal host to forward matching traffic to."),
-			"disabled":           optionalBoolAttribute("Disable this port forward rule."),
-			"nordr":              optionalBoolAttribute("Disable redirection for traffic matching this rule."),
-			"nosync":             optionalBoolAttribute("Prevent this rule from being synced to non-primary CARP members."),
-			"descr":              optionalStringAttribute("A description for this port forward rule."),
-			"natreflection":      enumAttribute("NAT reflection mode for this rule: enable, disable or purenat.", "enable", "disable", "purenat"),
-			"associated_rule_id": optionalStringAttribute("Associated firewall rule mode or id (empty string, `new`, `pass`, or an existing rule id)."),
-			"created_time":       schema.Int64Attribute{Computed: true, Description: "Unix timestamp of when this rule was originally created."},
-			"created_by":         schema.StringAttribute{Computed: true, Description: "Username and IP of the user who originally created this rule."},
-			"updated_time":       schema.Int64Attribute{Computed: true, Description: "Unix timestamp of when this rule was last updated."},
-			"updated_by":         schema.StringAttribute{Computed: true, Description: "Username and IP of the user who last updated this rule."},
+			"created_time": schema.Int64Attribute{
+				Computed:      true,
+				Description:   "Unix timestamp of when this rule was originally created.",
+				PlanModifiers: []planmodifier.Int64{useRecordedCreation{}},
+			},
+			"created_by": schema.StringAttribute{
+				Computed:      true,
+				Description:   "Username and IP of the user who originally created this rule.",
+				PlanModifiers: []planmodifier.String{useRecordedCreation{}},
+			},
+			"updated_time": schema.Int64Attribute{Computed: true, Description: "Unix timestamp of when this rule was last updated."},
+			"updated_by":   schema.StringAttribute{Computed: true, Description: "Username and IP of the user who last updated this rule."},
 		},
 	}
 }
 
-func (r *firewallNATPortForwardResource) key(iface, protocol, destination, target string) string {
-	return iface + "|" + protocol + "|" + destination + "|" + target
+// ModifyPlan keeps the planned ID and update stamps truthful. The destination
+// port can change in place, and the ID changes with it; an update that only
+// adopts `new` for an existing link changes nothing on the box, so neither do
+// the stamps.
+func (r *firewallNATPortForwardResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var plan, state firewallNATPortForwardModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if portForwardKeyOf(plan) != portForwardKeyOf(state) {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("id"), types.StringUnknown())...)
+	}
+	if r.onlyAdoptsLinkedRule(plan, state) {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("created_time"), state.CreatedTime)...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("created_by"), state.CreatedBy)...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("updated_time"), state.UpdatedTime)...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("updated_by"), state.UpdatedBy)...)
+	}
 }
 
-func (r *firewallNATPortForwardResource) find(ctx context.Context, iface, protocol, destination, target string) (any, map[string]any, bool, error) {
-	return findByKeys(ctx, r.client, firewallNATPortForwardPlural, map[string]string{
-		"interface":   iface,
-		"protocol":    protocol,
-		"destination": destination,
-		"target":      target,
+func (r *firewallNATPortForwardResource) find(ctx context.Context, key portForwardKey) (any, map[string]any, bool, error) {
+	return findOneByKeys(ctx, r.client, firewallNATPortForwardPlural, map[string]string{
+		"interface":        key.Interface,
+		"protocol":         key.Protocol,
+		"destination":      key.Destination,
+		"destination_port": key.DestinationPort,
 	})
 }
 
-func (r *firewallNATPortForwardResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	var plan firewallNATPortForwardModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	if resp.Diagnostics.HasError() || r.client == nil {
-		return
-	}
+// payload renders the request body shared by create and update.
+func (r *firewallNATPortForwardResource) payload(plan firewallNATPortForwardModel) map[string]any {
 	payload := map[string]any{}
 	setString(payload, "interface", plan.Interface)
 	setString(payload, "ipprotocol", plan.IPProtocol)
@@ -151,7 +225,40 @@ func (r *firewallNATPortForwardResource) Create(ctx context.Context, req resourc
 	setString(payload, "descr", plan.Descr)
 	setString(payload, "natreflection", plan.NATReflection)
 	setString(payload, "associated_rule_id", plan.AssociatedRuleID)
-	raw, err := r.client.Create(ctx, firewallNATPortForwardSingular, applyNow(payload))
+	return payload
+}
+
+// onlyAdoptsLinkedRule reports whether an update merely replaces the ID of an
+// existing linked rule with `new`, which is what importing a linked rule into a
+// configuration that sets `new` plans. Nothing changes on the box, so such an
+// update needs no request.
+func (r *firewallNATPortForwardResource) onlyAdoptsLinkedRule(plan, state firewallNATPortForwardModel) bool {
+	if plan.AssociatedRuleID.ValueString() != associatedRuleNew || !hasLinkedRule(state.AssociatedRuleID.ValueString()) {
+		return false
+	}
+	planned, current := r.payload(plan), r.payload(state)
+	delete(planned, "associated_rule_id")
+	delete(current, "associated_rule_id")
+	return reflect.DeepEqual(planned, current)
+}
+
+// setComputed copies the fields the API assigns from a create or update
+// response into m.
+func (r *firewallNATPortForwardResource) setComputed(m *firewallNATPortForwardModel, obj map[string]any) {
+	m.AssociatedRuleID = associatedRuleIDState(m.AssociatedRuleID, getString(obj, "associated_rule_id"))
+	m.CreatedTime = intValue(getInt(obj, "created_time"))
+	m.CreatedBy = strValue(getString(obj, "created_by"))
+	m.UpdatedTime = intValue(getInt(obj, "updated_time"))
+	m.UpdatedBy = strValue(getString(obj, "updated_by"))
+}
+
+func (r *firewallNATPortForwardResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan firewallNATPortForwardModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() || r.client == nil {
+		return
+	}
+	raw, err := r.client.Create(ctx, firewallNATPortForwardSingular, applyNow(r.payload(plan)))
 	if err != nil {
 		resp.Diagnostics.AddError("failed to create port forward rule", err.Error())
 		return
@@ -161,11 +268,8 @@ func (r *firewallNATPortForwardResource) Create(ctx context.Context, req resourc
 		resp.Diagnostics.AddError("failed to create port forward rule", err.Error())
 		return
 	}
-	plan.CreatedTime = intValue(getInt(obj, "created_time"))
-	plan.CreatedBy = strValue(getString(obj, "created_by"))
-	plan.UpdatedTime = intValue(getInt(obj, "updated_time"))
-	plan.UpdatedBy = strValue(getString(obj, "updated_by"))
-	plan.ID = types.StringValue(r.key(plan.Interface.ValueString(), plan.Protocol.ValueString(), plan.Destination.ValueString(), plan.Target.ValueString()))
+	r.setComputed(&plan, obj)
+	plan.ID = types.StringValue(portForwardKeyOf(plan).String())
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -175,15 +279,8 @@ func (r *firewallNATPortForwardResource) Read(ctx context.Context, req resource.
 	if resp.Diagnostics.HasError() || r.client == nil {
 		return
 	}
-	iface := state.Interface.ValueString()
-	protocol := state.Protocol.ValueString()
-	destination := state.Destination.ValueString()
-	target := state.Target.ValueString()
-	if iface == "" {
-		parts := splitKeyN(state.ID.ValueString(), 4)
-		iface, protocol, destination, target = parts[0], parts[1], parts[2], parts[3]
-	}
-	_, obj, found, err := r.find(ctx, iface, protocol, destination, target)
+	key := portForwardKeyOf(state)
+	_, obj, found, err := r.find(ctx, key)
 	if err != nil {
 		resp.Diagnostics.AddError("failed to read port forward rule", err.Error())
 		return
@@ -192,7 +289,7 @@ func (r *firewallNATPortForwardResource) Read(ctx context.Context, req resource.
 		resp.State.RemoveResource(ctx)
 		return
 	}
-	state.ID = types.StringValue(r.key(iface, protocol, destination, target))
+	state.ID = types.StringValue(key.String())
 	state.Interface = strValue(getString(obj, "interface"))
 	state.IPProtocol = strValue(getString(obj, "ipprotocol"))
 	state.Protocol = strValue(getString(obj, "protocol"))
@@ -207,7 +304,7 @@ func (r *firewallNATPortForwardResource) Read(ctx context.Context, req resource.
 	state.NoSync = boolValue(getBool(obj, "nosync"))
 	state.Descr = strValue(getString(obj, "descr"))
 	state.NATReflection = strValue(getString(obj, "natreflection"))
-	state.AssociatedRuleID = strValue(getString(obj, "associated_rule_id"))
+	state.AssociatedRuleID = associatedRuleIDState(state.AssociatedRuleID, getString(obj, "associated_rule_id"))
 	state.CreatedTime = intValue(getInt(obj, "created_time"))
 	state.CreatedBy = strValue(getString(obj, "created_by"))
 	state.UpdatedTime = intValue(getInt(obj, "updated_time"))
@@ -216,44 +313,37 @@ func (r *firewallNATPortForwardResource) Read(ctx context.Context, req resource.
 }
 
 func (r *firewallNATPortForwardResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan firewallNATPortForwardModel
+	var plan, state firewallNATPortForwardModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() || r.client == nil {
 		return
 	}
-	iface := plan.Interface.ValueString()
-	protocol := plan.Protocol.ValueString()
-	destination := plan.Destination.ValueString()
-	target := plan.Target.ValueString()
-	if iface == "" {
-		parts := splitKeyN(plan.ID.ValueString(), 4)
-		iface, protocol, destination, target = parts[0], parts[1], parts[2], parts[3]
-	}
-	id, _, found, err := r.find(ctx, iface, protocol, destination, target)
-	if err != nil || !found {
-		if err != nil {
-			resp.Diagnostics.AddError("failed to update port forward rule", err.Error())
-		} else {
-			resp.Diagnostics.AddError("port forward rule not found", "rule "+iface+"|"+protocol+"|"+destination+"|"+target+" no longer exists")
-		}
+	// Locate the rule by its key before this change: the update may itself
+	// change the destination port.
+	key := portForwardKeyOf(state)
+	id, _, found, err := r.find(ctx, key)
+	if err != nil {
+		resp.Diagnostics.AddError("failed to update port forward rule", err.Error())
 		return
 	}
-	payload := map[string]any{"id": id}
-	setString(payload, "interface", plan.Interface)
-	setString(payload, "ipprotocol", plan.IPProtocol)
-	setString(payload, "protocol", plan.Protocol)
-	setString(payload, "source", plan.Source)
-	setString(payload, "source_port", plan.SourcePort)
-	setString(payload, "destination", plan.Destination)
-	setString(payload, "destination_port", plan.DestinationPort)
-	setString(payload, "target", plan.Target)
-	setString(payload, "local_port", plan.LocalPort)
-	setBool(payload, "disabled", plan.Disabled)
-	setBool(payload, "nordr", plan.NoRDR)
-	setBool(payload, "nosync", plan.NoSync)
-	setString(payload, "descr", plan.Descr)
-	setString(payload, "natreflection", plan.NATReflection)
-	setString(payload, "associated_rule_id", plan.AssociatedRuleID)
+	if !found {
+		resp.Diagnostics.AddError("port forward rule not found", "rule "+key.String()+" no longer exists")
+		return
+	}
+	if r.onlyAdoptsLinkedRule(plan, state) {
+		// ModifyPlan has already carried every computed value over from state.
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+		return
+	}
+	payload := r.payload(plan)
+	payload["id"] = id
+	// pfSense only acts on `new` when creating a port forward; sent on an
+	// update it would be stored literally and break the link. Omitting it keeps
+	// the existing linked rule, which pfSense updates to match the port forward.
+	if plan.AssociatedRuleID.ValueString() == associatedRuleNew {
+		delete(payload, "associated_rule_id")
+	}
 	raw, err := r.client.Update(ctx, firewallNATPortForwardSingular, applyNow(payload))
 	if err != nil {
 		resp.Diagnostics.AddError("failed to update port forward rule", err.Error())
@@ -264,11 +354,8 @@ func (r *firewallNATPortForwardResource) Update(ctx context.Context, req resourc
 		resp.Diagnostics.AddError("failed to update port forward rule", err.Error())
 		return
 	}
-	plan.CreatedTime = intValue(getInt(obj, "created_time"))
-	plan.CreatedBy = strValue(getString(obj, "created_by"))
-	plan.UpdatedTime = intValue(getInt(obj, "updated_time"))
-	plan.UpdatedBy = strValue(getString(obj, "updated_by"))
-	plan.ID = types.StringValue(r.key(iface, protocol, destination, target))
+	r.setComputed(&plan, obj)
+	plan.ID = types.StringValue(portForwardKeyOf(plan).String())
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -278,15 +365,7 @@ func (r *firewallNATPortForwardResource) Delete(ctx context.Context, req resourc
 	if resp.Diagnostics.HasError() || r.client == nil {
 		return
 	}
-	iface := state.Interface.ValueString()
-	protocol := state.Protocol.ValueString()
-	destination := state.Destination.ValueString()
-	target := state.Target.ValueString()
-	if iface == "" {
-		parts := splitKeyN(state.ID.ValueString(), 4)
-		iface, protocol, destination, target = parts[0], parts[1], parts[2], parts[3]
-	}
-	id, _, found, err := r.find(ctx, iface, protocol, destination, target)
+	id, _, found, err := r.find(ctx, portForwardKeyOf(state))
 	if err != nil {
 		resp.Diagnostics.AddError("failed to delete port forward rule", err.Error())
 		return
@@ -301,6 +380,85 @@ func (r *firewallNATPortForwardResource) Delete(ctx context.Context, req resourc
 
 func (r *firewallNATPortForwardResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+}
+
+// hasLinkedRule reports whether an associated_rule_id refers to a linked
+// firewall rule, as opposed to linking none ("") or passing traffic without
+// one ("pass"). A `new` kept in state stands for the rule it created.
+func hasLinkedRule(associatedRuleID string) bool {
+	return associatedRuleID != "" && associatedRuleID != "pass"
+}
+
+// associatedRuleIDState returns the associated_rule_id to store for a rule
+// whose API value is api. pfSense replaces `new` with the generated ID of the
+// linked rule; keeping `new` in state while that link exists stops the
+// configured value from showing as a change on every plan.
+func associatedRuleIDState(prior types.String, api *string) types.String {
+	if prior.ValueString() == associatedRuleNew && api != nil && hasLinkedRule(*api) {
+		return prior
+	}
+	return strValue(api)
+}
+
+// requiresReplaceToLinkNewRule replaces a port forward when `new` is configured
+// but the existing rule has no linked firewall rule: pfSense only creates
+// linked rules when a port forward is created, so an update cannot add one.
+type requiresReplaceToLinkNewRule struct{}
+
+func (requiresReplaceToLinkNewRule) Description(context.Context) string {
+	return "Requires replacement when `new` is configured for a port forward that has no linked firewall rule."
+}
+
+func (m requiresReplaceToLinkNewRule) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (requiresReplaceToLinkNewRule) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	if req.StateValue.IsNull() || req.ConfigValue.ValueString() != associatedRuleNew {
+		return
+	}
+	if !hasLinkedRule(req.StateValue.ValueString()) {
+		resp.RequiresReplace = true
+	}
+}
+
+// useRecordedCreation keeps created_time and created_by from state when the
+// rule has a creation record. A rule without one, as some tools create, reports
+// the time of each read as created_time and no created_by, and pfSense writes a
+// record on its next update; the values then stay unknown until the update
+// returns them, rather than promising stale ones. An update that sends nothing
+// writes no record; ModifyPlan keeps the state values for it.
+type useRecordedCreation struct{}
+
+func (useRecordedCreation) Description(context.Context) string {
+	return "Uses the value in state once pfSense has recorded the rule's creation; otherwise it is known only after apply."
+}
+
+func (m useRecordedCreation) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (useRecordedCreation) PlanModifyInt64(ctx context.Context, req planmodifier.Int64Request, resp *planmodifier.Int64Response) {
+	if hasCreationRecord(ctx, req.State, &resp.Diagnostics) {
+		int64planmodifier.UseStateForUnknown().PlanModifyInt64(ctx, req, resp)
+	}
+}
+
+func (useRecordedCreation) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	if hasCreationRecord(ctx, req.State, &resp.Diagnostics) {
+		stringplanmodifier.UseStateForUnknown().PlanModifyString(ctx, req, resp)
+	}
+}
+
+// hasCreationRecord reports whether the rule in state has a creation record,
+// which pfSense reports as a non-empty created_by.
+func hasCreationRecord(ctx context.Context, state tfsdk.State, diags *diag.Diagnostics) bool {
+	if state.Raw.IsNull() {
+		return false
+	}
+	var createdBy types.String
+	diags.Append(state.GetAttribute(ctx, path.Root("created_by"), &createdBy)...)
+	return createdBy.ValueString() != ""
 }
 
 // ---------------------------------------------------------------------------

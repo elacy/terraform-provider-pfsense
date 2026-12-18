@@ -10,7 +10,7 @@ This file tracks coverage against the pfSense REST API v2
 | `pfsense_firewall_alias` | `FirewallAlias` | natural key: `name` |
 | `pfsense_firewall_rule` | `FirewallRule` | natural key: unique `descr` |
 | `pfsense_firewall_schedule` | `FirewallSchedule` | natural key: `name` |
-| `pfsense_firewall_nat_port_forward` | `PortForward` | natural key: `descr` |
+| `pfsense_firewall_nat_port_forward` | `PortForward` | composite: `interface` + `protocol` + `destination` + `destination_port` |
 | `pfsense_firewall_nat_one_to_one` | `OneToOneNAT` | natural key: `descr` |
 | `pfsense_firewall_nat_outbound` | `OutboundNAT` | natural key: `descr` |
 | `pfsense_firewall_virtual_ip` | `VirtualIP` | natural key: `descr` |
