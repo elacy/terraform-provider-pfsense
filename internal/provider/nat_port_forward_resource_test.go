@@ -14,18 +14,36 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 )
 
 // portForwardMock emulates the port forward endpoints of the pfSense REST API,
 // including its handling of associated_rule_id: `new` is replaced with a
-// generated rule ID on create, but stored as given on update.
+// generated rule ID on create, but stored as given on update. It also emulates
+// the creation record: pfSense writes one on create, and on the first update
+// of a rule that lacks one; until then it reports the time of each read as
+// created_time, and no created_by.
 type portForwardMock struct {
 	mu      sync.Mutex
 	rules   []map[string]any
 	linked  int
 	patches int
+	clock   int64
+}
+
+// now advances the mock's clock, so every read and write sees a new time.
+func (m *portForwardMock) now() int64 {
+	m.clock++
+	return m.clock
+}
+
+// recordCreation gives a rule the creation record pfSense writes.
+func (m *portForwardMock) recordCreation(rule map[string]any) {
+	rule["created_time"] = m.now()
+	rule["created_by"] = "admin@192.0.2.1 (API)"
 }
 
 func (m *portForwardMock) handler() http.Handler {
@@ -53,6 +71,7 @@ func (m *portForwardMock) handler() http.Handler {
 				m.linked++
 				body["associated_rule_id"] = fmt.Sprintf("nat_%d", m.linked)
 			}
+			m.recordCreation(body)
 			m.rules = append(m.rules, body)
 			writeEnvelope(w, 200, m.withID(len(m.rules)-1))
 
@@ -71,6 +90,9 @@ func (m *portForwardMock) handler() http.Handler {
 			delete(body, "id")
 			for k, v := range body {
 				m.rules[idx][k] = v
+			}
+			if _, ok := m.rules[idx]["created_by"]; !ok {
+				m.recordCreation(m.rules[idx])
 			}
 			m.patches++
 			writeEnvelope(w, 200, m.withID(idx))
@@ -97,10 +119,14 @@ func (m *portForwardMock) withID(i int) map[string]any {
 	for k, v := range m.rules[i] {
 		out[k] = v
 	}
+	if _, ok := out["created_by"]; !ok {
+		out["created_time"] = m.now()
+	}
 	return out
 }
 
-// seed adds a rule that already exists on the box, as created outside Terraform.
+// seed adds a rule that already exists on the box, as created outside Terraform
+// by a tool that wrote no creation record.
 func (m *portForwardMock) seed(port, associatedRuleID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -279,6 +305,69 @@ import {
 						return nil
 					}),
 				),
+			},
+		},
+	})
+}
+
+// TestNATPortForwardUpdateRecordsCreation updates a rule that has no creation
+// record. pfSense reports such a rule's created_time as the time of each read
+// and writes a record on its first update, so that update must leave created_*
+// unknown rather than promise the values in state. Once recorded, later updates
+// keep them.
+func TestNATPortForwardUpdateRecordsCreation(t *testing.T) {
+	mock := &portForwardMock{}
+	mock.seed("8014", "nat_existing")
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	const addr = "pfsense_firewall_nat_port_forward.a"
+	importBlock := `
+import {
+  to = pfsense_firewall_nat_port_forward.a
+  id = "wan|tcp|wan:ip|8014"
+}
+`
+	var recordedTime string
+
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: portForwardProviderHCL(srv.URL) + portForwardHCL("a", "8014", "192.168.10.70") + importBlock,
+				Check:  resource.TestCheckNoResourceAttr(addr, "created_by"),
+			},
+			{
+				Config: portForwardProviderHCL(srv.URL) + portForwardHCL("a", "8014", "192.168.10.71") + importBlock,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(addr, plancheck.ResourceActionUpdate),
+						plancheck.ExpectUnknownValue(addr, tfjsonpath.New("created_time")),
+						plancheck.ExpectUnknownValue(addr, tfjsonpath.New("created_by")),
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(addr, "created_by", "admin@192.0.2.1 (API)"),
+					resource.TestCheckResourceAttrWith(addr, "created_time", func(v string) error {
+						recordedTime = v
+						return nil
+					}),
+				),
+			},
+			{
+				Config: portForwardProviderHCL(srv.URL) + portForwardHCL("a", "8014", "192.168.10.72") + importBlock,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectKnownValue(addr, tfjsonpath.New("created_by"), knownvalue.StringExact("admin@192.0.2.1 (API)")),
+					},
+				},
+				Check: resource.TestCheckResourceAttrWith(addr, "created_time", func(v string) error {
+					if v != recordedTime {
+						return fmt.Errorf("created_time changed from %s to %s after the record was written", recordedTime, v)
+					}
+					return nil
+				}),
 			},
 		},
 	})

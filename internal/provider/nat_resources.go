@@ -7,6 +7,7 @@ import (
 
 	"github.com/elacy/terraform-provider-pfsense/v2/internal/client"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -14,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -158,12 +160,12 @@ func (r *firewallNATPortForwardResource) Schema(_ context.Context, _ resource.Sc
 			"created_time": schema.Int64Attribute{
 				Computed:      true,
 				Description:   "Unix timestamp of when this rule was originally created.",
-				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
+				PlanModifiers: []planmodifier.Int64{useRecordedCreation{}},
 			},
 			"created_by": schema.StringAttribute{
 				Computed:      true,
 				Description:   "Username and IP of the user who originally created this rule.",
-				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				PlanModifiers: []planmodifier.String{useRecordedCreation{}},
 			},
 			"updated_time": schema.Int64Attribute{Computed: true, Description: "Unix timestamp of when this rule was last updated."},
 			"updated_by":   schema.StringAttribute{Computed: true, Description: "Username and IP of the user who last updated this rule."},
@@ -189,6 +191,8 @@ func (r *firewallNATPortForwardResource) ModifyPlan(ctx context.Context, req res
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("id"), types.StringUnknown())...)
 	}
 	if r.onlyAdoptsLinkedRule(plan, state) {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("created_time"), state.CreatedTime)...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("created_by"), state.CreatedBy)...)
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("updated_time"), state.UpdatedTime)...)
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("updated_by"), state.UpdatedBy)...)
 	}
@@ -416,6 +420,45 @@ func (requiresReplaceToLinkNewRule) PlanModifyString(_ context.Context, req plan
 	if !hasLinkedRule(req.StateValue.ValueString()) {
 		resp.RequiresReplace = true
 	}
+}
+
+// useRecordedCreation keeps created_time and created_by from state when the
+// rule has a creation record. A rule without one, as some tools create, reports
+// the time of each read as created_time and no created_by, and pfSense writes a
+// record on its next update; the values then stay unknown until the update
+// returns them, rather than promising stale ones. An update that sends nothing
+// writes no record; ModifyPlan keeps the state values for it.
+type useRecordedCreation struct{}
+
+func (useRecordedCreation) Description(context.Context) string {
+	return "Uses the value in state once pfSense has recorded the rule's creation; otherwise it is known only after apply."
+}
+
+func (m useRecordedCreation) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (useRecordedCreation) PlanModifyInt64(ctx context.Context, req planmodifier.Int64Request, resp *planmodifier.Int64Response) {
+	if hasCreationRecord(ctx, req.State, &resp.Diagnostics) {
+		int64planmodifier.UseStateForUnknown().PlanModifyInt64(ctx, req, resp)
+	}
+}
+
+func (useRecordedCreation) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	if hasCreationRecord(ctx, req.State, &resp.Diagnostics) {
+		stringplanmodifier.UseStateForUnknown().PlanModifyString(ctx, req, resp)
+	}
+}
+
+// hasCreationRecord reports whether the rule in state has a creation record,
+// which pfSense reports as a non-empty created_by.
+func hasCreationRecord(ctx context.Context, state tfsdk.State, diags *diag.Diagnostics) bool {
+	if state.Raw.IsNull() {
+		return false
+	}
+	var createdBy types.String
+	diags.Append(state.GetAttribute(ctx, path.Root("created_by"), &createdBy)...)
+	return createdBy.ValueString() != ""
 }
 
 // ---------------------------------------------------------------------------
